@@ -1,0 +1,225 @@
+import { Play, Download, Trash2, Search, CheckCircle2, AlertCircle, Loader2, Upload } from 'lucide-react';
+import type { ConversionJob, LibraryTrack } from '../types';
+import { formatTime, sourceLabel } from '../lib/format';
+import { Artwork } from './Artwork';
+
+interface QueueViewProps {
+  jobs: ConversionJob[];
+  onPlayTrack: (track: LibraryTrack) => void;
+  onDeleteJob: (id: string) => Promise<void>;
+  onSearchSimilar: (query: string) => void;
+  onOpenSearch: () => void;
+  onOpenConvert: () => void;
+}
+
+export function QueueView({
+  jobs,
+  onPlayTrack,
+  onDeleteJob,
+  onSearchSimilar,
+  onOpenSearch,
+  onOpenConvert,
+}: QueueViewProps) {
+  const activeCount = jobs.filter(
+    (j) => j.status === 'queued' || j.status === 'fetching' || j.status === 'converting' || j.status === 'tagging'
+  ).length;
+  const completedCount = jobs.filter((j) => j.status === 'completed').length;
+
+  const handleClearFinished = () => {
+    jobs
+      .filter((j) => j.status === 'completed' || j.status === 'failed')
+      .forEach((j) => {
+        void onDeleteJob(j.id);
+      });
+  };
+
+  return (
+    <div className="max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-slate-200 dark:border-white/[0.07] pb-4">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-[#F1F3F6]">
+            Conversion Queue
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-[#98A2B3] mt-1 font-mono-tabular">
+            {activeCount} active · {completedCount} completed · {jobs.length} total
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {jobs.some((j) => j.status === 'completed' || j.status === 'failed') && (
+            <button
+              type="button"
+              onClick={handleClearFinished}
+              className="h-9 px-3.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] text-xs font-medium dark:text-[#F1F3F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Clear Finished
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            className="h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-xs font-semibold dark:text-[#0C0F14] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            New Fetch
+          </button>
+        </div>
+      </div>
+
+      {jobs.length === 0 ? (
+        <div className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] px-6 py-16 text-center space-y-3">
+          <div className="font-display text-lg font-medium text-slate-900 dark:text-[#F1F3F6]">Queue is empty</div>
+          <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
+            Fetched tracks and local file conversions appear here with real-time FFmpeg encoding progress.
+          </p>
+          <div className="flex items-center justify-center gap-2.5 pt-2">
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-sm font-semibold dark:text-[#0C0F14] cursor-pointer"
+            >
+              <Search className="w-4 h-4" />
+              <span>Search Audio</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenConvert}
+              className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-sm font-medium dark:text-[#F1F3F6] cursor-pointer"
+            >
+              <Upload className="w-4 h-4" />
+              <span>Convert Local File</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden">
+          {jobs.map((job) => {
+            const isWorking =
+              job.status === 'queued' ||
+              job.status === 'fetching' ||
+              job.status === 'converting' ||
+              job.status === 'tagging';
+            return (
+              <div key={job.id} className="p-4 sm:p-5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3.5">
+                  <Artwork
+                    src={job.thumbnail}
+                    alt={job.title}
+                    seed={job.id}
+                    className="w-12 h-12 rounded-md"
+                  />
+
+                  <div className="flex-1 min-w-0">
+                    <div className="text-sm font-medium text-slate-900 dark:text-[#F1F3F6] truncate">{job.title}</div>
+                    <div className="text-xs text-slate-500 dark:text-[#98A2B3] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="truncate max-w-[180px]">{job.artist}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{sourceLabel(job.source)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">{job.bitrate} kbps</span>
+                      {(job.startSec !== undefined || job.endSec !== undefined) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-tabular">
+                            Trim {formatTime(job.startSec ?? 0)}–{job.endSec ? formatTime(job.endSec) : 'end'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 justify-end">
+                    {isWorking && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 font-mono-tabular">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{job.progress}%</span>
+                      </span>
+                    )}
+
+                    {job.status === 'completed' && job.track && (
+                      <>
+                        <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-400 mr-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Ready</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onPlayTrack(job.track!)}
+                          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-900 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-xs font-medium dark:text-[#F1F3F6] transition-colors cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>Play</span>
+                        </button>
+                        <a
+                          href={job.track.downloadUrl}
+                          download
+                          className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-xs font-semibold dark:text-[#0C0F14] transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download MP3</span>
+                        </a>
+                      </>
+                    )}
+
+                    {job.status === 'failed' && (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-red-600 dark:text-red-400">
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        <span>Failed</span>
+                      </span>
+                    )}
+
+                    {!isWorking && (
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteJob(job.id)}
+                        aria-label={`Remove ${job.title} from queue`}
+                        className="h-8 w-8 rounded-md text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:text-[#6B7485] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isWorking && (
+                  <div className="space-y-1.5">
+                    <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden">
+                      <div
+                        className="h-full bg-[#C2410C] dark:bg-[#F97316] transition-all duration-300"
+                        style={{ width: `${Math.max(4, job.progress)}%` }}
+                      />
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-[#98A2B3]">{job.message}</div>
+                  </div>
+                )}
+
+                {job.status === 'failed' && job.error && (
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg bg-red-50 border border-red-200 dark:bg-red-500/10 dark:border-red-500/20 px-3.5 py-2.5">
+                    <p className="text-xs text-red-800 dark:text-red-200 leading-relaxed">{job.error}</p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {job.suggestedQuery && (
+                        <button
+                          type="button"
+                          onClick={() => onSearchSimilar(job.suggestedQuery!)}
+                          className="h-7 px-3 rounded-md bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-[11px] font-semibold dark:text-[#0C0F14] whitespace-nowrap cursor-pointer"
+                        >
+                          Find Matching MP3
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onOpenConvert}
+                        className="h-7 px-3 rounded-md bg-white border border-red-200 hover:bg-red-100/60 text-slate-900 dark:bg-white/[0.08] dark:border-transparent dark:hover:bg-white/[0.14] text-[11px] font-medium dark:text-[#F1F3F6] whitespace-nowrap cursor-pointer"
+                      >
+                        Convert File
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "SoundFetch",
+  "description": "Search, preview, fetch, convert, and organize MP3 audio files from links, text search, and local media uploads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
