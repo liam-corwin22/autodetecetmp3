@@ -41,9 +41,16 @@ export function Sidebar({
             onSelectView('search');
             onCloseMobile();
           }}
-          className="font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-[#F1F3F6] whitespace-nowrap shrink-0 cursor-pointer hover:text-slate-950 dark:hover:text-white transition-colors"
+          className="flex items-center gap-2.5 font-display text-lg font-semibold tracking-tight text-slate-900 dark:text-[#F1F3F6] whitespace-nowrap shrink-0 cursor-pointer hover:text-slate-950 dark:hover:text-white transition-colors"
         >
-          SoundFetch
+          <img
+            src="/favicon.svg"
+            alt=""
+            width={26}
+            height={26}
+            className="w-[26px] h-[26px] rounded-[7px] shrink-0"
+          />
+          <span>SoundFetch</span>
         </button>
         <button
           type="button"

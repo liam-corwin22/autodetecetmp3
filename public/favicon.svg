@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="SoundFetch icon">
+  <defs>
+    <linearGradient id="sf-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2430" />
+      <stop offset="100%" stop-color="#0C0F14" />
+    </linearGradient>
+    <linearGradient id="sf-accent" x1="16" y1="12" x2="48" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C" />
+      <stop offset="55%" stop-color="#F97316" />
+      <stop offset="100%" stop-color="#C2410C" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#sf-bg)" stroke="#F97316" stroke-opacity="0.35" stroke-width="2" />
+  <rect x="14" y="25" width="6" height="14" rx="3" fill="url(#sf-accent)" />
+  <rect x="23" y="16" width="6" height="32" rx="3" fill="url(#sf-accent)" />
+  <rect x="32" y="21" width="6" height="22" rx="3" fill="#FFFFFF" />
+  <rect x="41" y="14" width="6" height="36" rx="3" fill="url(#sf-accent)" />
+  <circle cx="50" cy="49" r="3.5" fill="#FB923C" />
+</svg>
