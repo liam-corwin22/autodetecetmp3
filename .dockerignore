@@ -1,0 +1,15 @@
+node_modules
+npm-debug.log*
+dist
+dist-server
+data
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+coverage
+.DS_Store
+*.log
+*.tmp
+COOLIFY.md

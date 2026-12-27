@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import { createServer as createViteServer } from 'vite';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -15,7 +14,7 @@ import { Ytdl } from '@distube/ytdl-core';
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_ROOT = process.cwd();
-const DATA_DIR = path.resolve(APP_ROOT, 'data');
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(APP_ROOT, 'data');
 const LIBRARY_DIR = path.resolve(DATA_DIR, 'library');
 const TMP_DIR = path.resolve(DATA_DIR, 'tmp');
 const LIBRARY_DB_PATH = path.resolve(DATA_DIR, 'library.json');
@@ -2356,6 +2355,7 @@ async function startServer(): Promise<void> {
   ytDlpAvailable = await detectYtDlp();
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
   // Basic security headers for API responses
@@ -3217,6 +3217,7 @@ async function startServer(): Promise<void> {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -3233,11 +3234,21 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(
       `SoundFetch server listening on http://localhost:${PORT} (ffmpeg: ${ffmpegAvailable ? 'available' : 'missing'}, yt-dlp: ${ytDlpAvailable ? 'available' : 'missing'})`
     );
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down gracefully...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 void startServer();
