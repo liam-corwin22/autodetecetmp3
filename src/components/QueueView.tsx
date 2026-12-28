@@ -1,4 +1,4 @@
-import { Play, Download, Trash2, Search, CheckCircle2, AlertCircle, Loader2, Upload } from 'lucide-react';
+import { Play, Download, Trash2, Search, CheckCircle2, AlertCircle, Loader2, Upload, Clock, X } from 'lucide-react';
 import type { ConversionJob, LibraryTrack } from '../types';
 import { formatTime, sourceLabel } from '../lib/format';
 import { Artwork } from './Artwork';
@@ -20,17 +20,26 @@ export function QueueView({
   onOpenSearch,
   onOpenConvert,
 }: QueueViewProps) {
-  const activeCount = jobs.filter(
-    (j) => j.status === 'queued' || j.status === 'fetching' || j.status === 'converting' || j.status === 'tagging'
-  ).length;
+  const runningJobs = jobs.filter(
+    (j) => j.status === 'fetching' || j.status === 'converting' || j.status === 'tagging'
+  );
+  const queuedJobs = jobs
+    .filter((j) => j.status === 'queued')
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const finishedJobs = jobs
+    .filter((j) => j.status === 'completed' || j.status === 'failed')
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const orderedJobs = [...runningJobs, ...queuedJobs, ...finishedJobs];
+  const queuedPositionById = new Map<string, number>();
+  queuedJobs.forEach((j, idx) => queuedPositionById.set(j.id, idx + 1));
+
   const completedCount = jobs.filter((j) => j.status === 'completed').length;
 
   const handleClearFinished = () => {
-    jobs
-      .filter((j) => j.status === 'completed' || j.status === 'failed')
-      .forEach((j) => {
-        void onDeleteJob(j.id);
-      });
+    finishedJobs.forEach((j) => {
+      void onDeleteJob(j.id);
+    });
   };
 
   return (
@@ -41,12 +50,12 @@ export function QueueView({
             Conversion Queue
           </h1>
           <p className="text-sm text-slate-600 dark:text-[#98A2B3] mt-1 font-mono-tabular">
-            {activeCount} active · {completedCount} completed · {jobs.length} total
+            {runningJobs.length} running · {queuedJobs.length} waiting · {completedCount} completed · {jobs.length} total
           </p>
         </div>
 
         <div className="flex items-center gap-2">
-          {jobs.some((j) => j.status === 'completed' || j.status === 'failed') && (
+          {finishedJobs.length > 0 && (
             <button
               type="button"
               onClick={handleClearFinished}
@@ -65,11 +74,23 @@ export function QueueView({
         </div>
       </div>
 
-      {jobs.length === 0 ? (
+      {queuedJobs.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-lg bg-orange-50/70 dark:bg-[#F97316]/[0.08] border border-orange-200/80 dark:border-[#F97316]/20 text-xs text-slate-800 dark:text-[#E2E8F0]">
+          <div className="flex items-center gap-2">
+            <Clock className="w-3.5 h-3.5 text-[#C2410C] dark:text-[#FB923C] shrink-0" />
+            <span>
+              Converting strictly <strong className="font-semibold">1 by 1</strong> — {runningJobs.length > 0 ? '1 running' : 'starting next'} ·{' '}
+              <span className="font-mono-tabular">{queuedJobs.length}</span> waiting in queue. Automatically advances to the next track after each finishes.
+            </span>
+          </div>
+        </div>
+      )}
+
+      {orderedJobs.length === 0 ? (
         <div className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] px-6 py-16 text-center space-y-3">
           <div className="font-display text-lg font-medium text-slate-900 dark:text-[#F1F3F6]">Queue is empty</div>
           <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
-            Fetched tracks and local file conversions appear here with real-time FFmpeg encoding progress.
+            Fetched tracks and local file conversions appear here and run 1 by 1 with real-time FFmpeg encoding progress.
           </p>
           <div className="flex items-center justify-center gap-2.5 pt-2">
             <button
@@ -92,12 +113,14 @@ export function QueueView({
         </div>
       ) : (
         <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden">
-          {jobs.map((job) => {
-            const isWorking =
-              job.status === 'queued' ||
+          {orderedJobs.map((job) => {
+            const isRunning =
               job.status === 'fetching' ||
               job.status === 'converting' ||
               job.status === 'tagging';
+            const isQueued = job.status === 'queued';
+            const waitPos = queuedPositionById.get(job.id);
+
             return (
               <div key={job.id} className="p-4 sm:p-5 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3.5">
@@ -105,13 +128,15 @@ export function QueueView({
                     src={job.thumbnail}
                     alt={job.title}
                     seed={job.id}
-                    className="w-12 h-12 rounded-md"
+                    className="w-12 h-12 rounded-md shrink-0"
                   />
 
                   <div className="flex-1 min-w-0">
-                    <div className="text-sm font-medium text-slate-900 dark:text-[#F1F3F6] truncate">{job.title}</div>
+                    <div dir="auto" className="text-sm font-medium text-slate-900 dark:text-[#F1F3F6] truncate">
+                      {job.title}
+                    </div>
                     <div className="text-xs text-slate-500 dark:text-[#98A2B3] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="truncate max-w-[180px]">{job.artist}</span>
+                      <span dir="auto" className="truncate max-w-[180px]">{job.artist}</span>
                       <span aria-hidden="true">·</span>
                       <span>{sourceLabel(job.source)}</span>
                       <span aria-hidden="true">·</span>
@@ -128,10 +153,17 @@ export function QueueView({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0 justify-end">
-                    {isWorking && (
+                    {isRunning && (
                       <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 font-mono-tabular">
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         <span>{job.progress}%</span>
+                      </span>
+                    )}
+
+                    {isQueued && (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-[#98A2B3] font-mono-tabular mr-1">
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>{waitPos === 1 ? 'Next' : `Waiting #${waitPos ?? ''}`}</span>
                       </span>
                     )}
 
@@ -167,20 +199,21 @@ export function QueueView({
                       </span>
                     )}
 
-                    {!isWorking && (
+                    {!isRunning && (
                       <button
                         type="button"
                         onClick={() => void onDeleteJob(job.id)}
-                        aria-label={`Remove ${job.title} from queue`}
+                        title={isQueued ? 'Cancel and remove from queue' : 'Remove from queue'}
+                        aria-label={isQueued ? `Cancel ${job.title}` : `Remove ${job.title} from queue`}
                         className="h-8 w-8 rounded-md text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:text-[#6B7485] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {isQueued ? <X className="w-4 h-4" /> : <Trash2 className="w-3.5 h-3.5" />}
                       </button>
                     )}
                   </div>
                 </div>
 
-                {isWorking && (
+                {isRunning && (
                   <div className="space-y-1.5">
                     <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-white/[0.08] overflow-hidden">
                       <div
@@ -189,6 +222,12 @@ export function QueueView({
                       />
                     </div>
                     <div className="text-xs text-slate-600 dark:text-[#98A2B3]">{job.message}</div>
+                  </div>
+                )}
+
+                {isQueued && (
+                  <div className="text-xs text-slate-500 dark:text-[#6B7485]">
+                    {job.message || 'Waiting for the current track to finish...'}
                   </div>
                 )}
 

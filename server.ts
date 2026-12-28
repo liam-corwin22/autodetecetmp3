@@ -244,6 +244,64 @@ const PODCAST_ID_RE = /^\d{1,16}:\d{1,16}$/;
 const LIBRIVOX_ID_RE = /^\d{1,10}$/;
 
 const jobs = new Map<string, ConversionJob>();
+interface QueuedTask {
+  jobId: string;
+  run: () => Promise<void>;
+  onCancel?: () => Promise<void>;
+}
+const jobQueue: QueuedTask[] = [];
+let isProcessingQueue = false;
+
+function refreshQueuedMessages(): void {
+  jobQueue.forEach((task, idx) => {
+    const job = jobs.get(task.jobId);
+    if (!job || job.status !== 'queued') return;
+    const pos = idx + 1;
+    updateJob(task.jobId, {
+      progress: 0,
+      message: pos === 1 ? 'Next in queue (starts right after current track)...' : `Waiting in queue (#${pos})...`,
+    });
+  });
+}
+
+async function drainSequentialQueue(): Promise<void> {
+  if (isProcessingQueue) return;
+  isProcessingQueue = true;
+  try {
+    while (jobQueue.length > 0) {
+      const task = jobQueue.shift()!;
+      refreshQueuedMessages();
+      const job = jobs.get(task.jobId);
+      if (!job) {
+        if (task.onCancel) await task.onCancel();
+        continue;
+      }
+      try {
+        await task.run();
+      } catch (err) {
+        updateJob(task.jobId, {
+          status: 'failed',
+          progress: 0,
+          message: 'Failed',
+          error: err instanceof Error ? err.message : 'Unexpected conversion error.',
+        });
+      }
+    }
+  } finally {
+    isProcessingQueue = false;
+  }
+}
+
+function enqueueSequentialJob(
+  jobId: string,
+  run: () => Promise<void>,
+  onCancel?: () => Promise<void>
+): void {
+  jobQueue.push({ jobId, run, onCancel });
+  refreshQueuedMessages();
+  void drainSequentialQueue();
+}
+
 let ffmpegAvailable = false;
 let ffmpegBin = 'ffmpeg';
 let ffprobeBin = 'ffprobe';
@@ -3721,16 +3779,104 @@ async function startServer(): Promise<void> {
       startSec,
       endSec,
       status: 'queued',
-      progress: 2,
-      message: 'Queued for download...',
+      progress: 0,
+      message: isProcessingQueue ? 'Waiting in queue...' : 'Starting download...',
       createdAt: now,
       updatedAt: now,
     };
     jobs.set(job.id, job);
 
-    // Run asynchronously
-    void runFetchJob(job, { album, genre, year, expectedDurationSec, archiveFile, nozikaIndex });
-    res.status(202).json(job);
+    // Run strictly 1 by 1 so the next job starts only after the previous finishes
+    enqueueSequentialJob(job.id, () =>
+      runFetchJob(job, { album, genre, year, expectedDurationSec, archiveFile, nozikaIndex })
+    );
+    res.status(202).json(jobs.get(job.id) || job);
+  });
+
+  app.post('/api/jobs/fetch/batch', (req, res) => {
+    const body = (req.body || {}) as { items?: unknown };
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Select at least one track to fetch.' });
+      return;
+    }
+    const capped = rawItems.slice(0, 30);
+    const created: ConversionJob[] = [];
+    const baseMs = Date.now();
+
+    capped.forEach((raw, idx) => {
+      const item = (raw || {}) as Record<string, unknown>;
+      const source = item.source;
+      const sourceId = typeof item.sourceId === 'string' ? item.sourceId.trim() : '';
+      if (
+        source !== 'audius' &&
+        source !== 'archive' &&
+        source !== 'nozika' &&
+        source !== 'hearthis' &&
+        source !== 'ccmixter' &&
+        source !== 'podcast' &&
+        source !== 'librivox' &&
+        source !== 'youtube'
+      ) {
+        return;
+      }
+      if (source === 'audius' && !AUDIUS_ID_RE.test(sourceId)) return;
+      if (source === 'archive' && !ARCHIVE_ID_RE.test(sourceId)) return;
+      if (source === 'nozika' && !isValidNozikaSourceId(sourceId)) return;
+      if (source === 'hearthis' && !HEARTHIS_PATH_RE.test(sourceId)) return;
+      if (source === 'ccmixter' && !CCMIXTER_ID_RE.test(sourceId)) return;
+      if (source === 'podcast' && !PODCAST_ID_RE.test(sourceId)) return;
+      if (source === 'librivox' && !LIBRIVOX_ID_RE.test(sourceId)) return;
+      if (source === 'youtube' && !YT_ID_RE.test(sourceId)) return;
+
+      const bitrate = normalizeBitrate(item.bitrate);
+      const sampleRate = normalizeSampleRate(item.sampleRate);
+      const title = sanitizeText(item.title, 180, 'Untitled Track');
+      const artist = sanitizeText(item.artist, 120, 'Unknown Artist');
+      const album = sanitizeText(item.album, 120, 'SoundFetch Library');
+      const genre = sanitizeText(item.genre, 60, '');
+      const year = sanitizeText(item.year, 10, '');
+      const archiveFile =
+        typeof item.archiveFile === 'string' && item.archiveFile.trim() ? item.archiveFile.trim() : undefined;
+      const rawNozikaIdx = item.nozikaIndex !== undefined ? Number(item.nozikaIndex) : undefined;
+      const nozikaIndex =
+        typeof rawNozikaIdx === 'number' && Number.isInteger(rawNozikaIdx) && rawNozikaIdx >= 0 && rawNozikaIdx < 5000
+          ? rawNozikaIdx
+          : undefined;
+      const thumbnail = assertSafeHttpsUrl(typeof item.thumbnail === 'string' ? item.thumbnail : '')?.toString() || '';
+      const sourceUrl = assertSafeHttpsUrl(typeof item.sourceUrl === 'string' ? item.sourceUrl : '')?.toString() || '';
+      const expectedDurationSec = Number.isFinite(Number(item.durationSec)) ? Math.max(0, Number(item.durationSec)) : 0;
+
+      // Preserve exact selection order with monotonic timestamps
+      const ts = new Date(baseMs + idx).toISOString();
+      const job: ConversionJob = {
+        id: crypto.randomUUID(),
+        title,
+        artist,
+        source,
+        sourceId,
+        sourceUrl,
+        thumbnail,
+        bitrate,
+        sampleRate,
+        status: 'queued',
+        progress: 0,
+        message: 'Waiting in queue...',
+        createdAt: ts,
+        updatedAt: ts,
+      };
+      jobs.set(job.id, job);
+      created.push(job);
+      enqueueSequentialJob(job.id, () =>
+        runFetchJob(job, { album, genre, year, expectedDurationSec, archiveFile, nozikaIndex })
+      );
+    });
+
+    if (created.length === 0) {
+      res.status(400).json({ error: 'No valid tracks were found in the selection.' });
+      return;
+    }
+    res.status(202).json({ jobs: created.map((j) => jobs.get(j.id) || j) });
   });
 
   app.post('/api/jobs/convert', (req, res, next) => {
@@ -3792,48 +3938,57 @@ async function startServer(): Promise<void> {
       sampleRate,
       startSec,
       endSec,
-      status: 'converting',
-      progress: 25,
-      message: 'Preparing uploaded media for MP3 encoding...',
+      status: 'queued',
+      progress: 0,
+      message: isProcessingQueue ? 'Waiting in queue...' : 'Preparing uploaded media for MP3 encoding...',
       createdAt: now,
       updatedAt: now,
     };
     jobs.set(job.id, job);
 
-    void (async () => {
-      try {
-        const expectedDur = await probeDurationSec(safeInputPath);
-        await finalizeJobToLibrary({
-          jobId: job.id,
-          inputPath: safeInputPath,
-          title,
-          artist,
-          album,
-          genre,
-          year,
-          source: 'upload',
-          sourceId: job.sourceId,
-          sourceUrl: '',
-          thumbnail: '',
-          bitrate,
-          sampleRate,
-          startSec,
-          endSec,
-          expectedDurationSec: expectedDur,
-        });
-      } catch (err) {
+    enqueueSequentialJob(
+      job.id,
+      async () => {
         updateJob(job.id, {
-          status: 'failed',
-          progress: 0,
-          message: 'Conversion failed',
-          error: err instanceof Error ? err.message : 'Unable to convert uploaded file.',
+          status: 'converting',
+          progress: 20,
+          message: 'Preparing uploaded media for MP3 encoding...',
         });
-      } finally {
-        await safeUnlink(safeInputPath);
-      }
-    })();
+        try {
+          const expectedDur = await probeDurationSec(safeInputPath);
+          await finalizeJobToLibrary({
+            jobId: job.id,
+            inputPath: safeInputPath,
+            title,
+            artist,
+            album,
+            genre,
+            year,
+            source: 'upload',
+            sourceId: job.sourceId,
+            sourceUrl: '',
+            thumbnail: '',
+            bitrate,
+            sampleRate,
+            startSec,
+            endSec,
+            expectedDurationSec: expectedDur,
+          });
+        } catch (err) {
+          updateJob(job.id, {
+            status: 'failed',
+            progress: 0,
+            message: 'Conversion failed',
+            error: err instanceof Error ? err.message : 'Unable to convert uploaded file.',
+          });
+        } finally {
+          await safeUnlink(safeInputPath);
+        }
+      },
+      () => safeUnlink(safeInputPath)
+    );
 
-    res.status(202).json(job);
+    res.status(202).json(jobs.get(job.id) || job);
   });
 
   app.get('/api/jobs', (_req, res) => {
@@ -3844,7 +3999,7 @@ async function startServer(): Promise<void> {
     res.json({ jobs: list });
   });
 
-  app.delete('/api/jobs/:id', (req, res) => {
+  app.delete('/api/jobs/:id', async (req, res) => {
     const id = req.params.id;
     if (!UUID_RE.test(id)) {
       res.status(400).json({ error: 'Invalid job ID.' });
@@ -3854,6 +4009,12 @@ async function startServer(): Promise<void> {
     if (!existing) {
       res.status(404).json({ error: 'Job not found.' });
       return;
+    }
+    const qIdx = jobQueue.findIndex((t) => t.jobId === id);
+    if (qIdx !== -1) {
+      const [removed] = jobQueue.splice(qIdx, 1);
+      if (removed.onCancel) await removed.onCancel();
+      refreshQueuedMessages();
     }
     jobs.delete(id);
     res.json({ ok: true });

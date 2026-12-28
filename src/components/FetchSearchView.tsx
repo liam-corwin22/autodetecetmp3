@@ -18,6 +18,7 @@ import {
   ChevronUp,
   Disc3,
   X,
+  Clock,
 } from 'lucide-react';
 import type {
   ArchiveItemDetail,
@@ -58,6 +59,7 @@ interface FetchSearchViewProps {
   onBatchSearch: (lines: string[]) => Promise<void>;
   onFetchAllBestBatch: () => Promise<void>;
   onQuickFetch: (result: SearchResult) => Promise<void>;
+  onFetchBatch: (results: SearchResult[]) => Promise<void>;
   onOpenOptions: (result: SearchResult) => void;
   onFetchYouTubeInfo: (info: YouTubeInfo) => Promise<void>;
   onOpenConvert: () => void;
@@ -145,6 +147,7 @@ export function FetchSearchView({
   onBatchSearch,
   onFetchAllBestBatch,
   onQuickFetch,
+  onFetchBatch,
   onOpenOptions,
   onFetchYouTubeInfo,
   onOpenConvert,
@@ -171,6 +174,8 @@ export function FetchSearchView({
   const [watchVideo, setWatchVideo] = useState<SearchResult | null>(null);
   const [ytSort, setYtSort] = useState<'relevance' | 'views' | 'shortest' | 'longest'>('relevance');
   const [ytHideLive, setYtHideLive] = useState(false);
+  const [selectedYtIds, setSelectedYtIds] = useState<Set<string>>(new Set());
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [expandedBatchIdx, setExpandedBatchIdx] = useState<Set<number>>(new Set());
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Set<string>>(new Set());
   const [archiveDetails, setArchiveDetails] = useState<Record<string, ArchiveItemDetail>>({});
@@ -197,6 +202,7 @@ export function FetchSearchView({
     e.preventDefault();
     if (!query.trim()) return;
     setShowEmbed(false);
+    setSelectedYtIds(new Set());
     void onSearch(query.trim(), sourceFilter);
   };
 
@@ -532,9 +538,164 @@ export function FetchSearchView({
     );
   };
 
-  const renderYouTubeCard = (item: SearchResult) => {
+  const youtubeResultsRaw = useMemo(
+    () => results.filter((r) => r.source === 'youtube'),
+    [results]
+  );
+
+  // Prune any selected YouTube IDs that are no longer in the current results or are live
+  useEffect(() => {
+    setSelectedYtIds((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(youtubeResultsRaw.filter((v) => !v.isLive).map((v) => v.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [youtubeResultsRaw]);
+
+  const sortedYoutubeResults = useMemo(() => {
+    const base = ytHideLive ? youtubeResultsRaw.filter((v) => !v.isLive) : youtubeResultsRaw;
+    if (ytSort === 'views') return [...base].sort((a, b) => (b.plays || 0) - (a.plays || 0));
+    if (ytSort === 'shortest') return [...base].sort((a, b) => (a.durationSec || 999999) - (b.durationSec || 999999));
+    if (ytSort === 'longest') return [...base].sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
+    return base;
+  }, [youtubeResultsRaw, ytHideLive, ytSort]);
+
+  const toggleSelectYt = (id: string) => {
+    setSelectedYtIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllYt = (pool: SearchResult[]) => {
+    const selectable = pool.filter((v) => !v.isLive);
+    if (selectable.length === 0) return;
+    const allSelected = selectable.every((v) => selectedYtIds.has(v.id));
+    setSelectedYtIds((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const v of selectable) next.delete(v.id);
+      } else {
+        for (const v of selectable) next.add(v.id);
+      }
+      return next;
+    });
+  };
+
+  const handleSubmitSelectedYt = async () => {
+    const selectedItems = sortedYoutubeResults.filter((v) => !v.isLive && selectedYtIds.has(v.id));
+    const fallbackItems =
+      selectedItems.length > 0
+        ? selectedItems
+        : youtubeResultsRaw.filter((v) => !v.isLive && selectedYtIds.has(v.id));
+    if (fallbackItems.length === 0 || batchSubmitting) return;
+    setBatchSubmitting(true);
+    try {
+      await onFetchBatch(fallbackItems);
+      setSelectedYtIds(new Set());
+    } finally {
+      setBatchSubmitting(false);
+    }
+  };
+
+  const renderYouTubeBatchToolbar = (pool: SearchResult[]) => {
+    const selectable = pool.filter((v) => !v.isLive);
+    if (selectable.length === 0) return null;
+    const selectedInPool = selectable.filter((v) => selectedYtIds.has(v.id)).length;
+    const totalSelected = selectedYtIds.size;
+    const allSelected = selectedInPool > 0 && selectedInPool === selectable.length;
+    const someSelected = selectedInPool > 0 && !allSelected;
+
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08]">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={allSelected ? true : someSelected ? 'mixed' : false}
+            onClick={() => toggleSelectAllYt(pool)}
+            className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-[#E2E8F0] hover:text-slate-950 dark:hover:text-white transition-colors cursor-pointer"
+          >
+            <span
+              className={`w-4 h-4 rounded flex items-center justify-center border transition-colors ${
+                allSelected || someSelected
+                  ? 'bg-[#C2410C] border-[#C2410C] text-white dark:bg-[#F97316] dark:border-[#F97316] dark:text-[#0C0F14]'
+                  : 'border-slate-300 dark:border-white/25 bg-transparent'
+              }`}
+            >
+              {allSelected ? (
+                <Check className="w-3 h-3 stroke-[3]" />
+              ) : someSelected ? (
+                <span className="w-2 h-0.5 bg-current rounded-full" />
+              ) : null}
+            </span>
+            <span>{allSelected ? 'Deselect all' : `Select all (${selectable.length})`}</span>
+          </button>
+
+          {totalSelected > 0 ? (
+            <>
+              <span aria-hidden="true" className="text-slate-300 dark:text-white/15">|</span>
+              <span className="text-xs font-mono-tabular text-slate-700 dark:text-[#C4CBD6]">
+                {totalSelected} selected · converts 1 by 1 · {defaultBitrate}k MP3
+              </span>
+              <button
+                type="button"
+                onClick={() => setSelectedYtIds(new Set())}
+                className="text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white transition-colors cursor-pointer"
+              >
+                Clear
+              </button>
+            </>
+          ) : (
+            <span className="text-xs text-slate-500 dark:text-[#6B7485] hidden sm:inline">
+              Select multiple videos to fetch & convert 1 by 1
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={totalSelected === 0 || batchSubmitting}
+          onClick={() => void handleSubmitSelectedYt()}
+          className={`inline-flex items-center gap-2 h-9 px-4 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+            totalSelected > 0
+              ? 'bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14]'
+              : 'bg-slate-100 text-slate-500 dark:bg-white/[0.06] dark:text-[#6B7485]'
+          }`}
+        >
+          {batchSubmitting ? (
+            <>
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <span>Queueing...</span>
+            </>
+          ) : (
+            <>
+              <Download className="w-3.5 h-3.5" />
+              <span>
+                {totalSelected > 0
+                  ? `Fetch & Convert Selected (${totalSelected})`
+                  : 'Fetch & Convert Selected'}
+              </span>
+            </>
+          )}
+        </button>
+      </div>
+    );
+  };
+
+  const renderYouTubeLine = (item: SearchResult) => {
     const activeJob = getJobStateForSource(item.source, item.sourceId);
+    const isQueued = activeJob?.status === 'queued';
     const savedInLib = librarySourceIds.has(`${item.source}:${item.sourceId}`);
+    const isSelected = !item.isLive && selectedYtIds.has(item.id);
     const viewsLabel =
       item.viewsText ||
       (item.plays !== undefined && item.plays > 0
@@ -544,143 +705,179 @@ export function FetchSearchView({
     return (
       <article
         key={item.id}
-        className="group flex flex-col rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08] overflow-hidden transition-colors hover:border-slate-300 dark:hover:border-white/[0.16]"
+        className={`group flex items-start sm:items-center gap-3 sm:gap-4 px-3.5 sm:px-5 py-3.5 sm:py-4 transition-colors ${
+          isSelected
+            ? 'bg-orange-50/70 dark:bg-[#F97316]/[0.07]'
+            : 'hover:bg-slate-50/80 dark:hover:bg-white/[0.025]'
+        }`}
       >
-        {/* Widescreen 16:9 thumbnail */}
-        <button
-          type="button"
-          onClick={() => setWatchVideo(item)}
-          aria-label={`Watch ${item.title}`}
-          className="relative aspect-video w-full overflow-hidden bg-slate-900 text-left cursor-pointer"
-        >
-          <Artwork
-            src={item.thumbnail}
-            alt={item.title}
-            seed={item.id}
-            className="w-full h-full transition-transform duration-200 ease-out group-hover:scale-[1.03]"
-          />
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/10 to-transparent opacity-80 group-hover:opacity-100 transition-opacity"
-          />
-          <span className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
-            <span className="w-14 h-14 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center">
-              <Play className="w-6 h-6 fill-current ml-0.5" />
-            </span>
-          </span>
-          {(item.isLive || item.durationText) && (
+        {/* Multi-select checkbox */}
+        <div className="pt-1 sm:pt-0 shrink-0">
+          {item.isLive ? (
             <span
-              className={`absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded text-xs font-mono-tabular font-semibold tracking-tight ${
-                item.isLive ? 'bg-red-600 text-white' : 'bg-black/80 text-white'
+              className="w-5 h-5 rounded border border-dashed border-slate-200 dark:border-white/10 inline-flex items-center justify-center"
+              title="Live streams cannot be batch converted"
+              aria-hidden="true"
+            />
+          ) : (
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={isSelected}
+              aria-label={`Select ${item.title}`}
+              onClick={() => toggleSelectYt(item.id)}
+              className={`w-5 h-5 rounded flex items-center justify-center border transition-colors cursor-pointer ${
+                isSelected
+                  ? 'bg-[#C2410C] border-[#C2410C] text-white dark:bg-[#F97316] dark:border-[#F97316] dark:text-[#0C0F14]'
+                  : 'border-slate-300 hover:border-[#C2410C] dark:border-white/25 dark:hover:border-[#F97316] bg-white dark:bg-transparent'
               }`}
             >
-              {item.isLive ? 'LIVE' : item.durationText}
-            </span>
+              {isSelected && <Check className="w-3.5 h-3.5 stroke-[3]" />}
+            </button>
           )}
-        </button>
+        </div>
 
-        {/* Clean metadata & actions */}
-        <div className="flex-1 flex flex-col p-4 gap-3">
-          <div className="space-y-1.5 min-w-0">
-            <h3
-              dir="auto"
-              title={item.title}
-              className="text-[15px] font-semibold text-slate-900 dark:text-[#F1F3F6] leading-snug line-clamp-2 min-h-[2.6em]"
+        {/* Widescreen 16:9 thumbnail + content line */}
+        <div className="flex flex-1 flex-col lg:flex-row lg:items-center gap-3 lg:gap-5 min-w-0">
+          <div className="flex flex-1 items-start sm:items-center gap-3.5 sm:gap-5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setWatchVideo(item)}
+              aria-label={`Watch ${item.title}`}
+              className="relative w-32 sm:w-48 md:w-56 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0 text-left cursor-pointer"
             >
-              {item.title}
-            </h3>
-            <div className="text-xs text-slate-500 dark:text-[#98A2B3] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-              <span dir="auto" className="font-medium text-slate-700 dark:text-[#C4CBD6] truncate max-w-[180px]">
-                {item.artist}
+              <Artwork
+                src={item.thumbnail}
+                alt={item.title}
+                seed={item.id}
+                className="w-full h-full transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+              />
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent opacity-80 group-hover:opacity-100 transition-opacity"
+              />
+              <span className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
+                <span className="w-11 h-11 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center">
+                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                </span>
               </span>
-              {viewsLabel && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono-tabular whitespace-nowrap">{viewsLabel}</span>
-                </>
-              )}
-              {item.ago && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="whitespace-nowrap">{item.ago}</span>
-                </>
-              )}
-            </div>
-            {item.description && (
-              <p
-                dir="auto"
-                className="text-xs text-slate-500 dark:text-[#6B7485] leading-relaxed line-clamp-2 pt-0.5"
-              >
-                {item.description}
-              </p>
-            )}
-          </div>
-
-          <div className="mt-auto pt-3 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              {item.isLive ? (
-                <span className="inline-flex items-center h-9 px-3 rounded-lg bg-slate-100 dark:bg-white/[0.06] text-xs font-medium text-slate-500 dark:text-[#98A2B3] whitespace-nowrap">
-                  Live stream
-                </span>
-              ) : activeJob ? (
-                <span className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300 text-xs font-mono-tabular whitespace-nowrap">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>{activeJob.progress}%</span>
-                </span>
-              ) : savedInLib ? (
-                <button
-                  type="button"
-                  onClick={() => void onQuickFetch(item)}
-                  title="Already in library — click to fetch another copy"
-                  className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 dark:text-emerald-300 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              {(item.isLive || item.durationText) && (
+                <span
+                  className={`absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded text-[11px] font-mono-tabular font-semibold tracking-tight ${
+                    item.isLive ? 'bg-red-600 text-white' : 'bg-black/85 text-white'
+                  }`}
                 >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Saved</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void onQuickFetch(item)}
-                  className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Fetch MP3</span>
-                </button>
+                  {item.isLive ? 'LIVE' : item.durationText}
+                </span>
               )}
+            </button>
 
+            <div className="min-w-0 flex-1 space-y-1.5">
               <button
                 type="button"
                 onClick={() => setWatchVideo(item)}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] dark:text-[#E2E8F0] text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+                dir="auto"
+                title={item.title}
+                className="block w-full text-left text-[14px] sm:text-[15px] font-semibold text-slate-900 dark:text-[#F1F3F6] leading-snug line-clamp-2 hover:text-[#C2410C] dark:hover:text-[#FB923C] transition-colors cursor-pointer"
               >
-                <Tv className="w-3.5 h-3.5" />
-                <span>Watch</span>
+                {item.title}
               </button>
-            </div>
-
-            <div className="flex items-center gap-1 shrink-0">
-              {!item.isLive && (
-                <button
-                  type="button"
-                  onClick={() => onOpenOptions(item)}
-                  title="Custom bitrate, trim, and ID3 tags"
-                  aria-label={`Options for ${item.title}`}
-                  className="h-9 w-9 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-[#98A2B3] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors cursor-pointer"
+              <div className="text-xs text-slate-500 dark:text-[#98A2B3] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span dir="auto" className="font-medium text-slate-700 dark:text-[#C4CBD6] truncate max-w-[200px]">
+                  {item.artist}
+                </span>
+                {viewsLabel && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular whitespace-nowrap">{viewsLabel}</span>
+                  </>
+                )}
+                {item.ago && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="whitespace-nowrap">{item.ago}</span>
+                  </>
+                )}
+              </div>
+              {item.description && (
+                <p
+                  dir="auto"
+                  className="hidden sm:block text-xs text-slate-500 dark:text-[#6B7485] leading-relaxed line-clamp-2 max-w-2xl"
                 >
-                  <SlidersHorizontal className="w-4 h-4" />
-                </button>
+                  {item.description}
+                </p>
               )}
-              <a
-                href={item.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                title="Open on YouTube"
-                aria-label={`Open ${item.title} on YouTube`}
-                className="h-9 w-9 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:text-[#6B7485] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors"
-              >
-                <ExternalLink className="w-4 h-4" />
-              </a>
             </div>
+          </div>
+
+          {/* Right action cluster */}
+          <div className="flex items-center gap-1.5 shrink-0 justify-start lg:justify-end">
+            {item.isLive ? (
+              <span className="inline-flex items-center h-9 px-3 rounded-lg bg-slate-100 dark:bg-white/[0.06] text-xs font-medium text-slate-500 dark:text-[#98A2B3] whitespace-nowrap">
+                Live stream
+              </span>
+            ) : isQueued ? (
+              <span className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-slate-100 text-slate-700 dark:bg-white/[0.08] dark:text-[#C4CBD6] text-xs font-medium whitespace-nowrap">
+                <Clock className="w-3.5 h-3.5" />
+                <span>Queued</span>
+              </span>
+            ) : activeJob ? (
+              <span className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300 text-xs font-mono-tabular whitespace-nowrap">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>{activeJob.progress}%</span>
+              </span>
+            ) : savedInLib ? (
+              <button
+                type="button"
+                onClick={() => void onQuickFetch(item)}
+                title="Already in library — click to fetch another copy"
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 dark:text-emerald-300 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Saved</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void onQuickFetch(item)}
+                className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Fetch MP3</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setWatchVideo(item)}
+              className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] dark:text-[#E2E8F0] text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Tv className="w-3.5 h-3.5" />
+              <span>Watch</span>
+            </button>
+
+            {!item.isLive && (
+              <button
+                type="button"
+                onClick={() => onOpenOptions(item)}
+                title="Custom bitrate, trim, and ID3 tags"
+                aria-label={`Options for ${item.title}`}
+                className="h-9 w-9 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-[#98A2B3] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <SlidersHorizontal className="w-4 h-4" />
+              </button>
+            )}
+
+            <a
+              href={item.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open on YouTube"
+              aria-label={`Open ${item.title} on YouTube`}
+              className="h-9 w-9 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:text-[#6B7485] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors"
+            >
+              <ExternalLink className="w-4 h-4" />
+            </a>
           </div>
         </div>
       </article>
@@ -694,19 +891,6 @@ export function FetchSearchView({
     () => results.filter((r) => r.source !== 'youtube'),
     [results]
   );
-
-  const youtubeResultsRaw = useMemo(
-    () => results.filter((r) => r.source === 'youtube'),
-    [results]
-  );
-
-  const sortedYoutubeResults = useMemo(() => {
-    const base = ytHideLive ? youtubeResultsRaw.filter((v) => !v.isLive) : youtubeResultsRaw;
-    if (ytSort === 'views') return [...base].sort((a, b) => (b.plays || 0) - (a.plays || 0));
-    if (ytSort === 'shortest') return [...base].sort((a, b) => (a.durationSec || 999999) - (b.durationSec || 999999));
-    if (ytSort === 'longest') return [...base].sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
-    return base;
-  }, [youtubeResultsRaw, ytHideLive, ytSort]);
 
   const audiusCount = results.filter((r) => r.source === 'audius').length;
   const hearthisCount = results.filter((r) => r.source === 'hearthis').length;
@@ -747,7 +931,7 @@ export function FetchSearchView({
                 Fetch, search, and play MP3 audio.
               </h1>
               <p className="text-sm sm:text-base text-[#D0D5DD] leading-relaxed">
-                Search Audius, Hearthis.at, ccMixter, Podcasts, LibriVox, Archive.org, Nozika.co, or YouTube links, paste multiple titles line-by-line, or play local audio files.
+                Search songs, artists, or albums, paste audio links or multiple titles line-by-line, or play local audio files.
               </p>
             </div>
 
@@ -794,7 +978,7 @@ export function FetchSearchView({
                     type="text"
                     value={query}
                     onChange={(e) => onQueryChange(e.target.value)}
-                    placeholder="Paste a YouTube, Nozika.co, or Hearthis.at URL, or search song, artist, album..."
+                    placeholder="Search a song, artist, or album, or paste an audio URL..."
                     className="w-full h-12 pl-11 pr-4 rounded-xl bg-white text-slate-900 placeholder-slate-500 border border-white/80 dark:bg-[#0C0F14]/90 dark:border-white/[0.14] text-sm sm:text-[15px] dark:text-[#F1F3F6] dark:placeholder-[#6B7485] focus:outline-none focus:border-[#F97316] transition-colors"
                   />
                 </div>
@@ -1222,20 +1406,18 @@ export function FetchSearchView({
 
             {loading ? (
               sourceFilter === 'youtube' ? (
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+                <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08] overflow-hidden">
                   {[0, 1, 2, 3, 4, 5].map((idx) => (
-                    <div
-                      key={idx}
-                      className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden animate-pulse"
-                    >
-                      <div className="aspect-video w-full bg-slate-200 dark:bg-white/[0.06]" />
-                      <div className="p-4 space-y-3">
-                        <div className="h-4 w-4/5 rounded bg-slate-200 dark:bg-white/[0.06]" />
-                        <div className="h-3 w-1/2 rounded bg-slate-100 dark:bg-white/[0.05]" />
-                        <div className="pt-3 border-t border-slate-100 dark:border-white/[0.05] flex gap-2">
-                          <div className="h-9 w-28 rounded-lg bg-slate-200 dark:bg-white/[0.06]" />
-                          <div className="h-9 w-20 rounded-lg bg-slate-100 dark:bg-white/[0.05]" />
-                        </div>
+                    <div key={idx} className="flex items-center gap-4 px-5 py-4 animate-pulse">
+                      <div className="w-5 h-5 rounded bg-slate-200 dark:bg-white/[0.06] shrink-0" />
+                      <div className="w-40 sm:w-52 aspect-video rounded-lg bg-slate-200 dark:bg-white/[0.06] shrink-0" />
+                      <div className="flex-1 space-y-2.5">
+                        <div className="h-4 w-3/4 rounded bg-slate-200 dark:bg-white/[0.06]" />
+                        <div className="h-3 w-1/3 rounded bg-slate-100 dark:bg-white/[0.05]" />
+                      </div>
+                      <div className="hidden sm:flex gap-2 shrink-0">
+                        <div className="h-9 w-28 rounded-lg bg-slate-200 dark:bg-white/[0.06]" />
+                        <div className="h-9 w-20 rounded-lg bg-slate-100 dark:bg-white/[0.05]" />
                       </div>
                     </div>
                   ))}
@@ -1261,7 +1443,7 @@ export function FetchSearchView({
                     No YouTube videos loaded for this search
                   </div>
                   <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
-                    Run a search with the YouTube filter active to load a full widescreen grid of up to 40 videos with one-click MP3 fetching.
+                    Run a search with the YouTube filter active to load up to 40 videos by line with multi-select 1-by-1 MP3 conversion.
                   </p>
                   <button
                     type="button"
@@ -1319,9 +1501,12 @@ export function FetchSearchView({
                     </div>
                   </div>
 
-                  {/* Huge 16:9 widescreen video grid */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-                    {sortedYoutubeResults.map((item) => renderYouTubeCard(item))}
+                  {/* Multi-select 1-by-1 batch toolbar */}
+                  {renderYouTubeBatchToolbar(sortedYoutubeResults)}
+
+                  {/* Clean horizontal YouTube lines */}
+                  <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08] overflow-hidden">
+                    {sortedYoutubeResults.map((item) => renderYouTubeLine(item))}
                   </div>
 
                   {youtubeHasMore && (
@@ -1353,7 +1538,7 @@ export function FetchSearchView({
                 <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
                   {results.length > 0
                     ? 'Switch to All Sources to view tracks returned from other providers.'
-                    : 'Enter a track name, artist, keyword, YouTube URL, Nozika.co link, or Hearthis.at URL above to preview streams and fetch tagged MP3 files.'}
+                    : 'Enter a track name, artist, keyword, or audio link above to preview streams and fetch tagged MP3 files.'}
                 </p>
                 {results.length > 0 ? (
                   <button
@@ -1430,8 +1615,10 @@ export function FetchSearchView({
                       </button>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-                      {youtubeResultsRaw.slice(0, 12).map((item) => renderYouTubeCard(item))}
+                    {renderYouTubeBatchToolbar(youtubeResultsRaw.slice(0, 12))}
+
+                    <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08] overflow-hidden">
+                      {youtubeResultsRaw.slice(0, 12).map((item) => renderYouTubeLine(item))}
                     </div>
 
                     {(youtubeCount > 12 || youtubeHasMore) && (

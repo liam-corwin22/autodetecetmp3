@@ -431,6 +431,55 @@ export default function App() {
     [defaultBitrate, showToast, startFetchJob]
   );
 
+  const handleBatchFetch = useCallback(
+    async (items: SearchResult[]) => {
+      const selectable = items.filter((item) => !item.isLive).slice(0, 30);
+      if (selectable.length === 0) {
+        showToast('No fetchable tracks selected.', 'error');
+        return;
+      }
+      try {
+        const payload = selectable.map((item) => ({
+          source: item.source,
+          sourceId: item.sourceId,
+          sourceUrl: item.url,
+          title: item.title,
+          artist: item.artist,
+          genre: item.genre,
+          year: item.year,
+          archiveFile: item.archiveFile,
+          nozikaIndex: item.nozikaIndex,
+          thumbnail: item.thumbnail,
+          durationSec: item.durationSec,
+          bitrate: defaultBitrate,
+        }));
+        const res = await fetch('/api/jobs/fetch/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: payload }),
+        });
+        const data = (await res.json()) as { jobs?: ConversionJob[]; error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not queue selected tracks.');
+        }
+        const created = data.jobs || [];
+        if (created.length > 0) {
+          setJobs((prev) => {
+            const newIds = new Set(created.map((j) => j.id));
+            return [...created, ...prev.filter((j) => !newIds.has(j.id))];
+          });
+          setActiveView('queue');
+          showToast(
+            `Queued ${created.length} ${created.length === 1 ? 'track' : 'tracks'} — converting 1 by 1.`
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to queue selected tracks.', 'error');
+      }
+    },
+    [defaultBitrate, showToast]
+  );
+
   const handleFetchArchiveTrack = useCallback(
     async (detail: ArchiveItemDetail, track: ArchiveTrackItem) => {
       try {
@@ -917,6 +966,7 @@ export default function App() {
               onFetchNozikaTrack={handleFetchNozikaTrack}
               onFetchAllNozikaTracks={handleFetchAllNozikaTracks}
               onQuickFetch={handleQuickFetch}
+              onFetchBatch={handleBatchFetch}
               onOpenOptions={setOptionsResult}
               onFetchYouTubeInfo={handleFetchYouTubeInfo}
               onOpenConvert={() => setActiveView('convert')}

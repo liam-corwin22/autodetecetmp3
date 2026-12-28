@@ -174,7 +174,7 @@ export function LibraryView({
           </div>
           <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
             {totalCount === 0
-              ? 'Fetch audio from Audius, Archive.org, Nozika.co, Hearthis, ccMixter, Podcasts, or LibriVox, or upload a local file to convert to MP3.'
+              ? 'Search and fetch audio tracks, or upload a local file to convert to MP3.'
               : 'Try clearing your search filter or switching source tabs.'}
           </p>
           <div className="flex items-center justify-center gap-2.5 pt-2">
