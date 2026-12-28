@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Search,
   Play,
@@ -8,9 +8,13 @@ import {
   Trash2,
   Upload,
   Headphones,
+  Check,
+  Archive,
+  Loader2,
 } from 'lucide-react';
 import type { AudioSource, LibrarySort, LibraryTrack, PlayerTrack } from '../types';
-import { formatBytes, formatTime, sourceLabel } from '../lib/format';
+import { formatBytes, formatTime } from '../lib/format';
+import { downloadTracksZip } from '../lib/http';
 import { Artwork } from './Artwork';
 
 interface LibraryViewProps {
@@ -34,19 +38,6 @@ interface LibraryViewProps {
   onOpenLocalPlay: () => void;
 }
 
-const SOURCE_FILTERS: Array<{ id: 'all' | AudioSource; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'audius', label: 'Audius' },
-  { id: 'archive', label: 'Archive' },
-  { id: 'nozika', label: 'Nozika' },
-  { id: 'hearthis', label: 'Hearthis' },
-  { id: 'ccmixter', label: 'ccMixter' },
-  { id: 'podcast', label: 'Podcasts' },
-  { id: 'librivox', label: 'LibriVox' },
-  { id: 'youtube', label: 'YouTube' },
-  { id: 'upload', label: 'Converted' },
-];
-
 export function LibraryView({
   tracks,
   totalCount,
@@ -68,6 +59,66 @@ export function LibraryView({
   onOpenLocalPlay,
 }: LibraryViewProps) {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [zipBusy, setZipBusy] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(tracks.map((t) => t.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [tracks]);
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allSelected = tracks.length > 0 && tracks.every((t) => selectedIds.has(t.id));
+  const someSelected = tracks.some((t) => selectedIds.has(t.id)) && !allSelected;
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(tracks.map((t) => t.id)));
+    }
+  };
+
+  const handleDownloadZip = async (mode: 'all' | 'selected') => {
+    if (zipBusy) return;
+    setZipError(null);
+    setZipBusy(true);
+    try {
+      if (mode === 'all') {
+        const isFiltered = Boolean(searchQuery.trim()) || sourceFilter !== 'all';
+        if (isFiltered && tracks.length > 0) {
+          await downloadTracksZip({ ids: tracks.map((t) => t.id) });
+        } else {
+          await downloadTracksZip({ all: true });
+        }
+      } else {
+        const ids = tracks.filter((t) => selectedIds.has(t.id)).map((t) => t.id);
+        await downloadTracksZip({ ids });
+      }
+    } catch (err) {
+      setZipError(err instanceof Error ? err.message : 'Could not download ZIP archive.');
+    } finally {
+      setZipBusy(false);
+    }
+  };
 
   return (
     <div className="max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
@@ -82,6 +133,21 @@ export function LibraryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {tracks.length > 0 && (
+            <button
+              type="button"
+              disabled={zipBusy}
+              onClick={() => void handleDownloadZip('all')}
+              className="inline-flex items-center gap-2 h-9 px-3.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 dark:bg-white/[0.08] dark:hover:bg-white/[0.14] text-xs font-medium dark:text-[#F1F3F6] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              {zipBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+              <span>
+                {searchQuery.trim() || sourceFilter !== 'all'
+                  ? `Download Shown ZIP (${tracks.length})`
+                  : `Download All ZIP (${totalCount})`}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenLocalPlay}
@@ -123,23 +189,6 @@ export function LibraryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-0.5 p-1 rounded-lg bg-[#F1F3F6] dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08] overflow-x-auto">
-            {SOURCE_FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => onSourceFilterChange(f.id)}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  sourceFilter === f.id
-                    ? 'bg-white text-slate-900 shadow-xs dark:bg-white/[0.12] dark:text-white dark:shadow-none'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white'
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
-          </div>
-
           <select
             aria-label="Sort library"
             value={sortBy}
@@ -175,7 +224,7 @@ export function LibraryView({
           <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
             {totalCount === 0
               ? 'Search and fetch audio tracks, or upload a local file to convert to MP3.'
-              : 'Try clearing your search filter or switching source tabs.'}
+              : 'Try clearing your search filter.'}
           </p>
           <div className="flex items-center justify-center gap-2.5 pt-2">
             {totalCount === 0 ? (
@@ -212,27 +261,122 @@ export function LibraryView({
           </div>
         </div>
       ) : (
-        <div className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[680px]">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-white/[0.07] text-[11px] font-medium text-slate-500 dark:text-[#98A2B3] bg-slate-50/70 dark:bg-transparent">
-                <th className="py-3 pl-4 pr-3 font-medium">Track</th>
-                <th className="py-3 px-3 font-medium">Source</th>
-                <th className="py-3 px-3 font-medium text-right">Duration</th>
-                <th className="py-3 px-3 font-medium text-right">Bitrate</th>
-                <th className="py-3 px-3 font-medium text-right">Size</th>
-                <th className="py-3 pl-3 pr-4 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05]">
-              {tracks.map((track) => {
-                const isCurrent = activePlayerTrack?.id === track.id && isPlaying;
-                const confirming = confirmDeleteId === track.id;
+        <div className="space-y-3">
+          {zipError && (
+            <div className="px-4 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 dark:bg-red-500/10 dark:border-red-500/20 dark:text-red-200">
+              {zipError}
+            </div>
+          )}
 
-                return (
-                  <tr key={track.id} className="hover:bg-slate-50 dark:hover:bg-white/[0.025] transition-colors">
-                    <td className="py-2.5 pl-4 pr-3">
-                      <div className="flex items-center gap-3 min-w-0">
+          {/* Multi-select ZIP download toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07]">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={allSelected ? true : someSelected ? 'mixed' : false}
+                onClick={toggleSelectAll}
+                className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-[#E2E8F0] hover:text-slate-950 dark:hover:text-white transition-colors cursor-pointer"
+              >
+                <span
+                  className={`w-4 h-4 rounded flex items-center justify-center border transition-colors ${
+                    allSelected || someSelected
+                      ? 'bg-[#C2410C] border-[#C2410C] text-white dark:bg-[#F97316] dark:border-[#F97316] dark:text-[#0C0F14]'
+                      : 'border-slate-300 dark:border-white/25 bg-transparent'
+                  }`}
+                >
+                  {allSelected ? (
+                    <Check className="w-3 h-3 stroke-[3]" />
+                  ) : someSelected ? (
+                    <span className="w-2 h-0.5 bg-current rounded-full" />
+                  ) : null}
+                </span>
+                <span>{allSelected ? 'Deselect all' : `Select all (${tracks.length})`}</span>
+              </button>
+
+              {selectedIds.size > 0 ? (
+                <>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-white/15">|</span>
+                  <span className="text-xs font-mono-tabular text-slate-700 dark:text-[#C4CBD6]">
+                    {selectedIds.size} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white transition-colors cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </>
+              ) : (
+                <span className="text-xs text-slate-500 dark:text-[#6B7485] hidden sm:inline">
+                  Select tracks to download together as a ZIP file
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  disabled={zipBusy}
+                  onClick={() => void handleDownloadZip('selected')}
+                  className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                >
+                  {zipBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Archive className="w-3.5 h-3.5" />}
+                  <span>Download Selected ZIP ({selectedIds.size})</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden overflow-x-auto">
+            <table className="w-full text-left border-collapse min-w-[720px]">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-white/[0.07] text-[11px] font-medium text-slate-500 dark:text-[#98A2B3] bg-slate-50/70 dark:bg-transparent">
+                  <th className="py-3 pl-4 pr-2 w-10">
+                    <span className="sr-only">Select</span>
+                  </th>
+                  <th className="py-3 pl-2 pr-3 font-medium">Track</th>
+                  <th className="py-3 px-3 font-medium text-right">Duration</th>
+                  <th className="py-3 px-3 font-medium text-right">Bitrate</th>
+                  <th className="py-3 px-3 font-medium text-right">Size</th>
+                  <th className="py-3 pl-3 pr-4 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05]">
+                {tracks.map((track) => {
+                  const isCurrent = activePlayerTrack?.id === track.id && isPlaying;
+                  const confirming = confirmDeleteId === track.id;
+                  const isSelected = selectedIds.has(track.id);
+
+                  return (
+                    <tr
+                      key={track.id}
+                      className={`transition-colors ${
+                        isSelected
+                          ? 'bg-orange-50/70 dark:bg-[#F97316]/[0.07]'
+                          : 'hover:bg-slate-50 dark:hover:bg-white/[0.025]'
+                      }`}
+                    >
+                      <td className="py-2.5 pl-4 pr-2 w-10">
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isSelected}
+                          aria-label={`Select ${track.title}`}
+                          onClick={() => toggleSelect(track.id)}
+                          className={`w-4.5 h-4.5 rounded flex items-center justify-center border transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#C2410C] border-[#C2410C] text-white dark:bg-[#F97316] dark:border-[#F97316] dark:text-[#0C0F14]'
+                              : 'border-slate-300 hover:border-[#C2410C] dark:border-white/25 dark:hover:border-[#F97316] bg-white dark:bg-transparent'
+                          }`}
+                        >
+                          {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                        </button>
+                      </td>
+                      <td className="py-2.5 pl-2 pr-3">
+                        <div className="flex items-center gap-3 min-w-0">
                         <button
                           type="button"
                           onClick={() => onPlayTrack(track)}
@@ -269,9 +413,6 @@ export function LibraryView({
                       </div>
                     </td>
 
-                    <td className="py-2.5 px-3 text-xs text-slate-600 dark:text-[#98A2B3] whitespace-nowrap">
-                      {sourceLabel(track.source)}
-                    </td>
                     <td className="py-2.5 px-3 text-xs font-mono-tabular text-slate-700 dark:text-[#C4CBD6] text-right whitespace-nowrap">
                       {track.durationSec > 0 ? formatTime(track.durationSec) : '--:--'}
                     </td>
@@ -343,6 +484,7 @@ export function LibraryView({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       )}
     </div>

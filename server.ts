@@ -12,6 +12,7 @@ import NodeID3 from 'node-id3';
 import yts from 'yt-search';
 import { Ytdl } from '@distube/ytdl-core';
 import { Innertube } from 'youtubei.js';
+import { ZipArchive, type ArchiverError } from 'archiver';
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_ROOT = process.cwd();
@@ -24,7 +25,8 @@ const AUDIUS_APP_NAME = 'soundfetch';
 const AUDIUS_API_BASE = 'https://discoveryprovider.audius.co/v1';
 
 type AudioSource = 'audius' | 'archive' | 'nozika' | 'hearthis' | 'ccmixter' | 'podcast' | 'librivox' | 'youtube' | 'upload';
-type BitrateOption = 128 | 192 | 256 | 320;
+type NumericBitrate = 128 | 192 | 256 | 320;
+type BitrateOption = 'auto' | NumericBitrate;
 type SampleRateOption = 44100 | 48000;
 type JobStatus = 'queued' | 'fetching' | 'converting' | 'tagging' | 'completed' | 'failed';
 
@@ -116,7 +118,7 @@ interface LibraryTrack {
   sourceId: string;
   sourceUrl: string;
   durationSec: number;
-  bitrate: BitrateOption;
+  bitrate: NumericBitrate;
   sampleRate: SampleRateOption;
   sizeBytes: number;
   thumbnail: string;
@@ -160,7 +162,7 @@ interface RawLibraryEntry {
   sourceId: string;
   sourceUrl: string;
   durationSec: number;
-  bitrate: BitrateOption;
+  bitrate: NumericBitrate;
   sampleRate: SampleRateOption;
   sizeBytes: number;
   thumbnail: string;
@@ -482,9 +484,33 @@ function sanitizeDownloadFilename(artist: string, title: string): string {
 }
 
 function normalizeBitrate(value: unknown): BitrateOption {
+  if (typeof value === 'string' && value.trim().toLowerCase() === 'auto') return 'auto';
   const n = Number(value);
   if (n === 128 || n === 192 || n === 256 || n === 320) return n;
   return 192;
+}
+
+function chooseAutoBitrate(audioCodec: string, audioBitrateKbps: number): NumericBitrate {
+  const codec = audioCodec.toLowerCase();
+  if (
+    codec === 'flac' ||
+    codec === 'alac' ||
+    codec === 'wav' ||
+    codec === 'aiff' ||
+    codec.startsWith('pcm_')
+  ) {
+    return 320;
+  }
+  if (!Number.isFinite(audioBitrateKbps) || audioBitrateKbps <= 0) {
+    return 192;
+  }
+  const isHighEfficiencyLossy =
+    codec === 'opus' || codec === 'aac' || codec === 'vorbis' || codec === 'eac3' || codec === 'ac3';
+  const target = isHighEfficiencyLossy ? audioBitrateKbps * 1.35 : audioBitrateKbps;
+  if (target <= 140) return 128;
+  if (target <= 210) return 192;
+  if (target <= 280) return 256;
+  return 320;
 }
 
 function normalizeSampleRate(value: unknown): SampleRateOption {
@@ -790,7 +816,14 @@ function parseFfmpegTimeSeconds(stderrChunk: string): number | null {
 
 async function probeAudioStreams(
   filePath: string
-): Promise<{ formatName: string; durationSec: number; audioCodec: string; videoCodec: string }> {
+): Promise<{
+  formatName: string;
+  durationSec: number;
+  audioCodec: string;
+  videoCodec: string;
+  audioBitrateKbps: number;
+}> {
+  const empty = { formatName: '', durationSec: 0, audioCodec: '', videoCodec: '', audioBitrateKbps: 0 };
   return new Promise((resolve) => {
     const proc = spawn(
       ffprobeBin,
@@ -798,7 +831,7 @@ async function probeAudioStreams(
         '-v',
         'error',
         '-show_entries',
-        'stream=codec_name,codec_type:format=format_name,duration',
+        'stream=codec_name,codec_type,bit_rate:format=format_name,duration,bit_rate',
         '-of',
         'json',
         filePath,
@@ -809,29 +842,38 @@ async function probeAudioStreams(
     proc.stdout.on('data', (chunk) => {
       out += chunk.toString();
     });
-    proc.on('error', () => resolve({ formatName: '', durationSec: 0, audioCodec: '', videoCodec: '' }));
+    proc.on('error', () => resolve(empty));
     proc.on('close', (code) => {
       if (code !== 0) {
-        resolve({ formatName: '', durationSec: 0, audioCodec: '', videoCodec: '' });
+        resolve(empty);
         return;
       }
       try {
         const parsed = JSON.parse(out) as {
-          format?: { format_name?: string; duration?: string };
-          streams?: Array<{ codec_name?: string; codec_type?: string }>;
+          format?: { format_name?: string; duration?: string; bit_rate?: string };
+          streams?: Array<{ codec_name?: string; codec_type?: string; bit_rate?: string }>;
         };
         const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
         const audio = streams.find((s) => s.codec_type === 'audio');
         const video = streams.find((s) => s.codec_type === 'video');
         const dur = Number(parsed.format?.duration || 0);
+        const streamBitrate = Number(audio?.bit_rate || 0);
+        const formatBitrate = Number(parsed.format?.bit_rate || 0);
+        const rawBps =
+          Number.isFinite(streamBitrate) && streamBitrate > 0
+            ? streamBitrate
+            : !video && Number.isFinite(formatBitrate) && formatBitrate > 0
+              ? formatBitrate
+              : 0;
         resolve({
           formatName: String(parsed.format?.format_name || '').toLowerCase(),
           durationSec: Number.isFinite(dur) && dur > 0 ? dur : 0,
           audioCodec: String(audio?.codec_name || '').toLowerCase(),
           videoCodec: String(video?.codec_name || '').toLowerCase(),
+          audioBitrateKbps: rawBps > 0 ? Math.round(rawBps / 1000) : 0,
         });
       } catch {
-        resolve({ formatName: '', durationSec: 0, audioCodec: '', videoCodec: '' });
+        resolve(empty);
       }
     });
   });
@@ -954,7 +996,7 @@ async function normalizeCoverToBaselineJpeg(inputPath: string, outJpgPath: strin
 async function transcodeToMp3(options: {
   inputPath: string;
   outputPath: string;
-  bitrate: BitrateOption;
+  bitrate: NumericBitrate;
   sampleRate: SampleRateOption;
   startSec?: number;
   endSec?: number;
@@ -2694,6 +2736,8 @@ async function finalizeJobToLibrary(params: {
   const albumName = params.album || 'SoundFetch Library';
   let coverTempPath: string | undefined;
 
+  let resolvedBitrate: NumericBitrate = params.bitrate === 'auto' ? 192 : params.bitrate;
+
   try {
     if (params.thumbnail) {
       const img = await fetchImageBufferSafe(params.thumbnail);
@@ -2707,8 +2751,11 @@ async function finalizeJobToLibrary(params: {
       }
     }
 
-    if (params.startSec !== undefined && params.startSec > 0 && ffmpegAvailable) {
-      const inputInfo = await probeAudioStreams(params.inputPath);
+    const needsProbe =
+      ffmpegAvailable && (params.bitrate === 'auto' || (params.startSec !== undefined && params.startSec > 0));
+    const inputInfo = needsProbe ? await probeAudioStreams(params.inputPath) : undefined;
+
+    if (params.startSec !== undefined && params.startSec > 0 && inputInfo) {
       if (inputInfo.durationSec > 0 && params.startSec >= inputInfo.durationSec) {
         throw new Error(
           `Trim start time (${formatDuration(params.startSec)}) is beyond the end of this audio (${formatDuration(inputInfo.durationSec)}).`
@@ -2716,17 +2763,24 @@ async function finalizeJobToLibrary(params: {
       }
     }
 
+    if (params.bitrate === 'auto' && inputInfo) {
+      resolvedBitrate = chooseAutoBitrate(inputInfo.audioCodec, inputInfo.audioBitrateKbps);
+    }
+
     updateJob(params.jobId, {
       status: 'converting',
       progress: 48,
-      message: `Encoding MP3 at ${params.bitrate} kbps with ID3v2.3 tags...`,
+      message:
+        params.bitrate === 'auto'
+          ? `Encoding MP3 at Auto (${resolvedBitrate} kbps) with ID3v2.3 tags...`
+          : `Encoding MP3 at ${resolvedBitrate} kbps with ID3v2.3 tags...`,
     });
 
     if (ffmpegAvailable) {
       await transcodeToMp3({
         inputPath: params.inputPath,
         outputPath,
-        bitrate: params.bitrate,
+        bitrate: resolvedBitrate,
         sampleRate: params.sampleRate,
         startSec: params.startSec,
         endSec: params.endSec,
@@ -2742,7 +2796,10 @@ async function finalizeJobToLibrary(params: {
         onProgress: (pct) => {
           updateJob(params.jobId, {
             progress: 48 + Math.round(pct * 0.42),
-            message: `Encoding MP3 (${pct}%)...`,
+            message:
+              params.bitrate === 'auto'
+                ? `Encoding MP3 at Auto (${resolvedBitrate} kbps) — ${pct}%`
+                : `Encoding MP3 (${pct}%)...`,
           });
         },
       });
@@ -2796,7 +2853,7 @@ async function finalizeJobToLibrary(params: {
     sourceId: params.sourceId,
     sourceUrl: params.sourceUrl,
     durationSec: measuredDuration,
-    bitrate: params.bitrate,
+    bitrate: resolvedBitrate,
     sampleRate: params.sampleRate,
     sizeBytes: stat.size,
     thumbnail: params.thumbnail,
@@ -4084,6 +4141,128 @@ async function startServer(): Promise<void> {
       totalCount: existing.length,
       totalBytes,
     });
+  });
+
+  async function resolveAndStreamLibraryZip(
+    req: Request,
+    res: Response,
+    opts: { all: boolean; ids: string[] }
+  ): Promise<void> {
+    if (!opts.all && opts.ids.length === 0) {
+      res.status(400).json({ error: 'Select at least one MP3 track to download as ZIP.' });
+      return;
+    }
+
+    const entries = await readLibraryDb();
+    let candidates: RawLibraryEntry[];
+    if (opts.all) {
+      candidates = entries;
+    } else {
+      const byId = new Map(entries.map((e) => [e.id, e]));
+      const seen = new Set<string>();
+      candidates = [];
+      for (const id of opts.ids) {
+        if (!UUID_RE.test(id) || seen.has(id)) continue;
+        const found = byId.get(id);
+        if (found) {
+          seen.add(id);
+          candidates.push(found);
+        }
+      }
+    }
+
+    const filesToZip: Array<{ mp3Path: string; entryName: string }> = [];
+    const usedNames = new Set<string>();
+    const makeUniqueName = (rawName: string): string => {
+      const base = rawName.toLowerCase().endsWith('.mp3') ? rawName.slice(0, -4) : rawName;
+      let candidate = `${base}.mp3`;
+      let n = 2;
+      while (usedNames.has(candidate.toLowerCase())) {
+        candidate = `${base} (${n}).mp3`;
+        n += 1;
+      }
+      usedNames.add(candidate.toLowerCase());
+      return candidate;
+    };
+
+    for (const entry of candidates) {
+      const mp3Path = safeResolveIn(LIBRARY_DIR, entry.filename);
+      if (!mp3Path) continue;
+      try {
+        const st = await fsp.stat(mp3Path);
+        if (!st.isFile() || st.size <= 0) continue;
+      } catch {
+        continue;
+      }
+      const dlName = sanitizeDownloadFilename(entry.artist, entry.title);
+      filesToZip.push({ mp3Path, entryName: makeUniqueName(dlName) });
+    }
+
+    if (filesToZip.length === 0) {
+      res.status(404).json({ error: 'No available MP3 files found to include in ZIP.' });
+      return;
+    }
+
+    const zipFilename =
+      filesToZip.length === 1
+        ? 'soundfetch-track.zip'
+        : `soundfetch-mp3s-${filesToZip.length}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${zipFilename}"; filename*=UTF-8''${encodeURIComponent(zipFilename)}`
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+
+    const archive = new ZipArchive({ store: true });
+    req.on('close', () => {
+      if (!res.writableEnded) {
+        archive.abort();
+      }
+    });
+    archive.on('warning', (err: ArchiverError) => {
+      if (err.code !== 'ENOENT') {
+        archive.destroy(err);
+      }
+    });
+    archive.on('error', (err: ArchiverError) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: err.message || 'Failed to build ZIP archive.' });
+      } else {
+        res.destroy(err);
+      }
+    });
+
+    archive.pipe(res);
+    for (const item of filesToZip) {
+      archive.file(item.mp3Path, { name: item.entryName });
+    }
+    await archive.finalize();
+  }
+
+  app.get('/api/library/download-zip', async (req, res) => {
+    const all = req.query.all === '1' || req.query.all === 'true';
+    const rawIds = typeof req.query.ids === 'string' ? req.query.ids : '';
+    const ids = rawIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => UUID_RE.test(s))
+      .slice(0, 200);
+    await resolveAndStreamLibraryZip(req, res, { all, ids });
+  });
+
+  app.post('/api/library/download-zip', async (req, res) => {
+    const body = (req.body || {}) as { all?: unknown; ids?: unknown };
+    const all = body.all === true;
+    const ids = Array.isArray(body.ids)
+      ? body.ids
+          .filter((id): id is string => typeof id === 'string' && UUID_RE.test(id.trim()))
+          .map((id) => id.trim())
+          .slice(0, 500)
+      : [];
+    await resolveAndStreamLibraryZip(req, res, { all, ids });
   });
 
   app.patch('/api/library/:id', async (req, res) => {

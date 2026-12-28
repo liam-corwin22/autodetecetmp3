@@ -21,7 +21,7 @@ interface FetchOptionsModalProps {
   onConfirm: (result: SearchResult, options: FetchOptionsPayload) => Promise<void>;
 }
 
-const BITRATES: BitrateOption[] = [128, 192, 256, 320];
+const BITRATES: BitrateOption[] = ['auto', 128, 192, 256, 320];
 
 export function FetchOptionsModal({ result, defaultBitrate, onClose, onConfirm }: FetchOptionsModalProps) {
   const [title, setTitle] = useState('');
@@ -193,19 +193,20 @@ export function FetchOptionsModal({ result, defaultBitrate, onClose, onConfirm }
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <div className="text-xs font-medium text-slate-600 dark:text-[#98A2B3] mb-1.5">Bitrate</div>
-              <div className="grid grid-cols-4 gap-1 p-1 rounded-lg bg-[#F1F3F6] dark:bg-[#0C0F14] border border-slate-200 dark:border-white/[0.08]">
+              <div className="grid grid-cols-5 gap-1 p-1 rounded-lg bg-[#F1F3F6] dark:bg-[#0C0F14] border border-slate-200 dark:border-white/[0.08]">
                 {BITRATES.map((br) => (
                   <button
                     key={br}
                     type="button"
                     onClick={() => setBitrate(br)}
+                    title={br === 'auto' ? 'Auto-pick best MP3 bitrate (128–320 kbps) from the source audio' : `${br} kbps MP3`}
                     className={`h-8 rounded-md font-mono-tabular text-xs font-medium transition-colors cursor-pointer ${
                       bitrate === br
                         ? 'bg-[#C2410C] text-white dark:bg-[#F97316] dark:text-[#0C0F14]'
                         : 'text-slate-600 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white'
                     }`}
                   >
-                    {br}
+                    {br === 'auto' ? 'Auto' : br}
                   </button>
                 ))}
               </div>

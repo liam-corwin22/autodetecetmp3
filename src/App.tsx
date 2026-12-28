@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUp } from 'lucide-react';
 import type {
   ActiveView,
   ArchiveItemDetail,
@@ -10,6 +11,7 @@ import type {
   LibraryResponse,
   LibrarySort,
   LibraryTrack,
+  LegalPageId,
   NozikaAlbumDetail,
   NozikaTrackItem,
   PlayerTrack,
@@ -18,7 +20,6 @@ import type {
   SearchSourceFilter,
   YouTubeInfo,
 } from './types';
-import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { FetchSearchView } from './components/FetchSearchView';
 import { QueueView } from './components/QueueView';
@@ -27,10 +28,13 @@ import { ConvertFileView } from './components/ConvertFileView';
 import { AudioPlayerDock } from './components/AudioPlayerDock';
 import { TagEditModal } from './components/TagEditModal';
 import { FetchOptionsModal, type FetchOptionsPayload } from './components/FetchOptionsModal';
+import { Footer } from './components/Footer';
+import { LegalPageView } from './components/LegalPageView';
 import { readJsonResponse } from './lib/http';
 
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('search');
+  const [legalPage, setLegalPage] = useState<LegalPageId | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [defaultBitrate, setDefaultBitrate] = useState<BitrateOption>(192);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -54,7 +58,7 @@ export default function App() {
 
   // Search state
   const [searchMode, setSearchMode] = useState<SearchMode>('single');
-  const [searchQuery, setSearchQuery] = useState('lofi beats');
+  const [searchQuery, setSearchQuery] = useState('');
   const [batchText, setBatchText] = useState('');
   const [batchItems, setBatchItems] = useState<BatchSearchItem[]>([]);
   const [sourceFilter, setSourceFilter] = useState<SearchSourceFilter>('all');
@@ -74,6 +78,10 @@ export default function App() {
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
   const localObjectUrlRef = useRef<string | null>(null);
   const [activeLocalFileName, setActiveLocalFileName] = useState<string | null>(null);
+
+  // Scroll-to-top button visibility
+  const mainRef = useRef<HTMLElement | null>(null);
+  const [showScrollTop, setShowScrollTop] = useState(false);
 
   // Jobs state
   const [jobs, setJobs] = useState<ConversionJob[]>([]);
@@ -330,8 +338,7 @@ export default function App() {
     initialLoadedRef.current = true;
     void fetchLibrary('', 'all', 'newest');
     void fetchJobs();
-    void runSearch('lofi beats', 'all');
-  }, [fetchLibrary, fetchJobs, runSearch]);
+  }, [fetchLibrary, fetchJobs]);
 
   // Refetch library when filters change
   useEffect(() => {
@@ -898,33 +905,35 @@ export default function App() {
   };
 
   return (
-    <div className="h-dvh flex bg-[#F7F8FA] dark:bg-[#0C0F14] text-slate-900 dark:text-[#F1F3F6] overflow-hidden transition-colors">
-      <Sidebar
+    <div className="h-dvh flex flex-col bg-[#F7F8FA] dark:bg-[#0C0F14] text-slate-900 dark:text-[#F1F3F6] overflow-hidden transition-colors">
+      <TopBar
         activeView={activeView}
-        onSelectView={setActiveView}
+        onSelectView={(view) => {
+          setLegalPage(null);
+          setActiveView(view);
+          mainRef.current?.scrollTo({ top: 0 });
+        }}
         activeJobCount={activeJobCount}
         libraryCount={libraryTotalCount}
         libraryBytes={libraryTotalBytes}
         mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
+        onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        onCloseMobileMenu={() => setMobileMenuOpen(false)}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
       />
 
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        <TopBar
-          activeView={activeView}
-          onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onQuickSearch={(q) => {
-            setSearchMode('single');
-            setSearchQuery(q);
-            setActiveView('search');
-            void runSearch(q, 'all');
-          }}
-          onOpenConvert={() => setActiveView('convert')}
-        />
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
 
-        <main className="flex-1 overflow-y-auto">
+        <main
+          ref={mainRef}
+          onScroll={(e) => {
+            const next = e.currentTarget.scrollTop > 220;
+            setShowScrollTop((prev) => (prev === next ? prev : next));
+          }}
+          className="flex-1 overflow-y-auto flex flex-col"
+        >
+          <div className="flex-1">
           <input
             ref={localFileInputRef}
             type="file"
@@ -937,6 +946,20 @@ export default function App() {
             }}
           />
 
+          {legalPage ? (
+            <LegalPageView
+              page={legalPage}
+              onSelectPage={(next) => {
+                setLegalPage(next);
+                mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              onBack={() => {
+                setLegalPage(null);
+                mainRef.current?.scrollTo({ top: 0 });
+              }}
+            />
+          ) : (
+            <>
           {activeView === 'search' && (
             <FetchSearchView
               searchMode={searchMode}
@@ -1035,6 +1058,16 @@ export default function App() {
               }}
             />
           )}
+            </>
+          )}
+          </div>
+          <Footer
+            activeLegalPage={legalPage}
+            onOpenLegal={(page) => {
+              setLegalPage(page);
+              mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
         </main>
 
         <AudioPlayerDock
@@ -1073,11 +1106,33 @@ export default function App() {
         onConfirm={handleConfirmOptions}
       />
 
+      {showScrollTop && (
+        <button
+          type="button"
+          onClick={() => mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+          aria-label="Scroll back to top"
+          title="Back to top"
+          className={`fixed right-5 z-40 h-11 w-11 rounded-full bg-white hover:bg-slate-50 text-slate-900 border border-slate-200 shadow-lg dark:bg-[#1A1F2A] dark:hover:bg-[#232A38] dark:text-[#F1F3F6] dark:border-white/[0.14] inline-flex items-center justify-center transition-all duration-150 cursor-pointer ${
+            activePlayerTrack ? 'bottom-24' : 'bottom-6'
+          }`}
+        >
+          <ArrowUp className="w-5 h-5" />
+        </button>
+      )}
+
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-24 right-5 z-50 px-4 py-2.5 rounded-lg text-xs font-medium border shadow-lg transition-all ${
+          className={`fixed right-5 z-50 px-4 py-2.5 rounded-lg text-xs font-medium border shadow-lg transition-all ${
+            activePlayerTrack
+              ? showScrollTop
+                ? 'bottom-38'
+                : 'bottom-24'
+              : showScrollTop
+                ? 'bottom-20'
+                : 'bottom-6'
+          } ${
             toast.tone === 'error'
               ? 'bg-red-50 border-red-200 text-red-800 dark:bg-[#2A1416] dark:border-red-500/35 dark:text-red-200'
               : 'bg-white border-slate-200 text-slate-900 dark:bg-[#1A1F2A] dark:border-white/[0.14] dark:text-[#F1F3F6]'

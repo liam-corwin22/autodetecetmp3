@@ -84,9 +84,8 @@ interface FetchSearchViewProps {
   onFetchAllNozikaTracks: (detail: NozikaAlbumDetail) => void;
 }
 
-const BITRATES: BitrateOption[] = [128, 192, 256, 320];
+const BITRATES: BitrateOption[] = ['auto', 128, 192, 256, 320];
 const QUICK_QUERIES = [
-  'Lofi Beats',
   'Ambient Piano',
   'Synthwave',
   'Jazz Instrumental',
@@ -95,7 +94,6 @@ const QUICK_QUERIES = [
 ];
 
 const SAMPLE_BATCH_LINES = [
-  'Lofi hip hop chill',
   'Ambient piano solo',
   'Synthwave retro night',
   'Jazz saxophone instrumental',
@@ -651,7 +649,7 @@ export function FetchSearchView({
             <>
               <span aria-hidden="true" className="text-slate-300 dark:text-white/15">|</span>
               <span className="text-xs font-mono-tabular text-slate-700 dark:text-[#C4CBD6]">
-                {totalSelected} selected · converts 1 by 1 · {defaultBitrate}k MP3
+                {totalSelected} selected · converts 1 by 1 · {defaultBitrate === 'auto' ? 'Auto' : `${defaultBitrate}k`} MP3
               </span>
               <button
                 type="button"
@@ -1042,13 +1040,14 @@ export function FetchSearchView({
                         key={br}
                         type="button"
                         onClick={() => onDefaultBitrateChange(br)}
+                        title={br === 'auto' ? 'Auto-pick best MP3 bitrate (128–320 kbps) from the source audio' : `${br} kbps MP3`}
                         className={`px-2 py-1 rounded-md font-mono-tabular text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                           defaultBitrate === br
                             ? 'bg-white text-slate-900 dark:bg-white/[0.16] dark:text-white'
                             : 'text-[#CBD5E1] hover:text-white'
                         }`}
                       >
-                        {br}k
+                        {br === 'auto' ? 'Auto' : `${br}k`}
                       </button>
                     ))}
                   </div>
@@ -1062,7 +1061,7 @@ export function FetchSearchView({
                   value={batchText}
                   onChange={(e) => onBatchTextChange(e.target.value)}
                   rows={5}
-                  placeholder={'Paste one song title, artist, or YouTube URL per line (up to 25 lines):\nLofi hip hop chill\nAmbient piano solo\nhttps://www.youtube.com/watch?v=...'}
+                  placeholder={'Paste one song title, artist, or audio URL per line (up to 25 lines)'}
                   className="flex-1 px-4 py-3 rounded-xl bg-white text-slate-900 placeholder-slate-500 border border-white/80 dark:bg-[#0C0F14]/90 dark:border-white/[0.14] text-sm dark:text-[#F1F3F6] dark:placeholder-[#6B7485] focus:outline-none focus:border-[#F97316] transition-colors resize-y min-h-[120px] leading-relaxed"
                 />
                 <div className="flex sm:flex-col gap-2 shrink-0">
@@ -1122,13 +1121,14 @@ export function FetchSearchView({
                         key={br}
                         type="button"
                         onClick={() => onDefaultBitrateChange(br)}
+                        title={br === 'auto' ? 'Auto-pick best MP3 bitrate (128–320 kbps) from the source audio' : `${br} kbps MP3`}
                         className={`px-2 py-1 rounded-md font-mono-tabular text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                           defaultBitrate === br
                             ? 'bg-white text-slate-900 dark:bg-white/[0.16] dark:text-white'
                             : 'text-[#CBD5E1] hover:text-white'
                         }`}
                       >
-                        {br}k
+                        {br === 'auto' ? 'Auto' : `${br}k`}
                       </button>
                     ))}
                   </div>
@@ -1370,45 +1370,57 @@ export function FetchSearchView({
                 </h2>
                 {!loading && results.length > 0 && (
                   <div className="text-xs text-slate-500 dark:text-[#98A2B3] font-mono-tabular mt-0.5">
-                    {[
-                      audiusCount > 0 ? `${audiusCount} Audius` : null,
-                      hearthisCount > 0 ? `${hearthisCount} Hearthis` : null,
-                      ccmixterCount > 0 ? `${ccmixterCount} ccMixter` : null,
-                      podcastCount > 0 ? `${podcastCount} Podcasts` : null,
-                      librivoxCount > 0 ? `${librivoxCount} LibriVox` : null,
-                      archiveCount > 0 || archiveTotalFound > 0
-                        ? archiveTotalFound > archiveCount
-                          ? `${archiveCount} of ${archiveTotalFound.toLocaleString()} Archive.org`
-                          : `${archiveCount} Archive.org`
-                        : null,
-                      nozikaCount > 0 ? `${nozikaCount} Nozika` : null,
-                      youtubeCount > 0 ? `${youtubeCount} YouTube` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
+                    {results.length} {results.length === 1 ? 'result' : 'results'}
                   </div>
                 )}
               </div>
 
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F1F3F6] dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-x-auto">
-                {SOURCE_TABS.map((tab) => {
-                  const active = sourceFilter === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => onSourceFilterChange(tab.id)}
-                      className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        active
-                          ? 'bg-white text-slate-900 shadow-xs dark:bg-white/[0.12] dark:text-white dark:shadow-none'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
+              {(() => {
+                const sourceCounts: Record<SearchSourceFilter, number> = {
+                  all: results.length,
+                  audius: audiusCount,
+                  hearthis: hearthisCount,
+                  ccmixter: ccmixterCount,
+                  podcast: podcastCount,
+                  librivox: librivoxCount,
+                  archive: archiveCount,
+                  nozika: nozikaCount,
+                  youtube: youtubeCount,
+                };
+                const nonEmptyTabs = SOURCE_TABS.filter(
+                  (tab) => tab.id !== 'all' && sourceCounts[tab.id] > 0
+                );
+                const shouldShowBar =
+                  !loading &&
+                  results.length > 0 &&
+                  (nonEmptyTabs.length >= 2 ||
+                    (nonEmptyTabs.length === 1 &&
+                      sourceFilter !== 'all' &&
+                      sourceFilter !== nonEmptyTabs[0].id));
+                if (!shouldShowBar) return null;
+                const tabsToShow = [SOURCE_TABS[0], ...nonEmptyTabs];
+                return (
+                  <div className="flex items-center gap-1 p-1 rounded-lg bg-[#F1F3F6] dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-x-auto">
+                    {tabsToShow.map((tab) => {
+                      const active = sourceFilter === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => onSourceFilterChange(tab.id)}
+                          className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            active
+                              ? 'bg-white text-slate-900 shadow-xs dark:bg-white/[0.12] dark:text-white dark:shadow-none'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
 
             {loading ? (
@@ -1452,13 +1464,15 @@ export function FetchSearchView({
                   <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
                     Run a search with the YouTube filter active to load up to 40 videos by line with multi-select 1-by-1 MP3 conversion.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => void onSearch(query.trim() || 'Lofi Beats', 'youtube')}
-                    className="inline-flex items-center h-10 px-5 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-sm font-semibold dark:text-[#0C0F14] cursor-pointer"
-                  >
-                    Search YouTube Videos
-                  </button>
+                  {query.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void onSearch(query.trim(), 'youtube')}
+                      className="inline-flex items-center h-10 px-5 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-sm font-semibold dark:text-[#0C0F14] cursor-pointer"
+                    >
+                      Search YouTube Videos
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-6">
@@ -1547,7 +1561,7 @@ export function FetchSearchView({
                     ? 'Switch to All Sources to view tracks returned from other providers.'
                     : 'Enter a track name, artist, keyword, or audio link above to preview streams and fetch tagged MP3 files.'}
                 </p>
-                {results.length > 0 ? (
+                {results.length > 0 && (
                   <button
                     type="button"
                     onClick={() => onSourceFilterChange('all')}
@@ -1555,62 +1569,20 @@ export function FetchSearchView({
                   >
                     Show All Sources
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onQueryChange('Lofi Beats');
-                      void onSearch('Lofi Beats', 'all');
-                    }}
-                    className="inline-flex items-center h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-sm font-semibold dark:text-[#0C0F14] cursor-pointer"
-                  >
-                    Browse Lofi Beats
-                  </button>
                 )}
               </div>
             ) : (
               <div className="space-y-8">
-                {/* Direct MP3 audio list (all non-YouTube providers) */}
-                {(sourceFilter === 'all' ? nonYoutubeResults : visibleResults).length > 0 && (
-                  <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden">
-                    {(sourceFilter === 'all' ? nonYoutubeResults : visibleResults).map((item) => renderResultRow(item, false))}
-                  </div>
-                )}
-
-                {(sourceFilter === 'all' || sourceFilter === 'archive') &&
-                  archiveCount < archiveTotalFound &&
-                  !youtubeInfo && (
-                    <div className="flex items-center justify-center pt-1">
-                      <button
-                        type="button"
-                        disabled={archiveLoadingMore}
-                        onClick={() => void onLoadMoreArchive()}
-                        className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-800 dark:bg-[#13171F] dark:hover:bg-white/[0.05] dark:border-white/[0.09] dark:text-[#F1F3F6] text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                      >
-                        {archiveLoadingMore ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C2410C] dark:text-[#F97316]" />
-                            <span>Loading more Archive.org items...</span>
-                          </>
-                        ) : (
-                          <span>
-                            Load More Archive.org ({archiveCount.toLocaleString()} of {archiveTotalFound.toLocaleString()})
-                          </span>
-                        )}
-                      </button>
-                    </div>
-                  )}
-
-                {/* Dedicated spacious YouTube widescreen section inside All Sources */}
+                {/* YouTube results shown first at the top in All Sources */}
                 {sourceFilter === 'all' && youtubeCount > 0 && !youtubeInfo && (
-                  <div className="space-y-4 pt-2">
+                  <div className="space-y-4">
                     <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-white/[0.07] pb-3">
                       <div>
                         <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-[#F1F3F6]">
                           YouTube Videos
                         </h3>
                         <div className="text-xs text-slate-500 dark:text-[#98A2B3] font-mono-tabular mt-0.5">
-                          {youtubeCount} widescreen videos loaded{youtubeHasMore ? ' · more available' : ''}
+                          {youtubeCount} videos loaded{youtubeHasMore ? ' · more available' : ''}
                         </div>
                       </div>
                       <button
@@ -1663,6 +1635,52 @@ export function FetchSearchView({
                     )}
                   </div>
                 )}
+
+                {/* Other sources list directly below YouTube */}
+                {(sourceFilter === 'all' ? nonYoutubeResults : visibleResults).length > 0 && (
+                  <div className="space-y-4">
+                    {sourceFilter === 'all' && youtubeCount > 0 && !youtubeInfo && (
+                      <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-white/[0.07] pb-3 pt-2">
+                        <div>
+                          <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-[#F1F3F6]">
+                            Other Sources
+                          </h3>
+                          <div className="text-xs text-slate-500 dark:text-[#98A2B3] font-mono-tabular mt-0.5">
+                            {nonYoutubeResults.length} audio results
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden">
+                      {(sourceFilter === 'all' ? nonYoutubeResults : visibleResults).map((item) => renderResultRow(item, false))}
+                    </div>
+                  </div>
+                )}
+
+                {(sourceFilter === 'all' || sourceFilter === 'archive') &&
+                  archiveCount < archiveTotalFound &&
+                  !youtubeInfo && (
+                    <div className="flex items-center justify-center pt-1">
+                      <button
+                        type="button"
+                        disabled={archiveLoadingMore}
+                        onClick={() => void onLoadMoreArchive()}
+                        className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-800 dark:bg-[#13171F] dark:hover:bg-white/[0.05] dark:border-white/[0.09] dark:text-[#F1F3F6] text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      >
+                        {archiveLoadingMore ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-[#C2410C] dark:text-[#F97316]" />
+                            <span>Loading more Archive.org items...</span>
+                          </>
+                        ) : (
+                          <span>
+                            Load More Archive.org ({archiveCount.toLocaleString()} of {archiveTotalFound.toLocaleString()})
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  )}
               </div>
             )}
           </section>

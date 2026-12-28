@@ -1,9 +1,11 @@
 export type AudioSource = 'audius' | 'archive' | 'nozika' | 'hearthis' | 'ccmixter' | 'podcast' | 'librivox' | 'youtube' | 'upload';
 export type SearchSourceFilter = 'all' | 'audius' | 'archive' | 'nozika' | 'hearthis' | 'ccmixter' | 'podcast' | 'librivox' | 'youtube';
 export type SearchMode = 'single' | 'batch';
-export type BitrateOption = 128 | 192 | 256 | 320;
+export type NumericBitrate = 128 | 192 | 256 | 320;
+export type BitrateOption = 'auto' | NumericBitrate;
 export type SampleRateOption = 44100 | 48000;
 export type ActiveView = 'search' | 'queue' | 'library' | 'convert';
+export type LegalPageId = 'about' | 'terms' | 'privacy' | 'dmca' | 'cookies' | 'disclaimer';
 export type LibrarySort = 'newest' | 'title' | 'duration' | 'size';
 
 export interface SearchResult {
@@ -118,7 +120,7 @@ export interface LibraryTrack {
   sourceId: string;
   sourceUrl: string;
   durationSec: number;
-  bitrate: BitrateOption;
+  bitrate: NumericBitrate;
   sampleRate: SampleRateOption;
   sizeBytes: number;
   thumbnail: string;
