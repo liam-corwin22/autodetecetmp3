@@ -27,6 +27,7 @@ import { ConvertFileView } from './components/ConvertFileView';
 import { AudioPlayerDock } from './components/AudioPlayerDock';
 import { TagEditModal } from './components/TagEditModal';
 import { FetchOptionsModal, type FetchOptionsPayload } from './components/FetchOptionsModal';
+import { readJsonResponse } from './lib/http';
 
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('search');
@@ -110,7 +111,7 @@ export default function App() {
       params.set('sort', sort);
       const res = await fetch(`/api/library?${params.toString()}`);
       if (!res.ok) throw new Error('Failed to load library.');
-      const data = (await res.json()) as LibraryResponse;
+      const data = await readJsonResponse<LibraryResponse>(res, 'Failed to load library.');
       setLibraryTracks(data.tracks);
       setLibraryTotalCount(data.totalCount);
       setLibraryTotalBytes(data.totalBytes);
@@ -125,7 +126,7 @@ export default function App() {
     try {
       const res = await fetch('/api/jobs');
       if (!res.ok) return;
-      const data = (await res.json()) as { jobs: ConversionJob[] };
+      const data = await readJsonResponse<{ jobs: ConversionJob[] }>(res, 'Failed to load queue.');
       setJobs(data.jobs);
     } catch {
       // Ignore transient poll error
@@ -149,7 +150,7 @@ export default function App() {
       const apiSource = filter === 'youtube' ? 'youtube' : 'all';
       const params = new URLSearchParams({ q: trimmed, source: apiSource, archivePage: '1', archiveRows: '20' });
       const res = await fetch(`/api/search?${params.toString()}`);
-      const data = (await res.json()) as {
+      const data = await readJsonResponse<{
         error?: string;
         type?: 'youtube_url' | 'nozika_url' | 'hearthis_url' | 'text_search';
         youtubeInfo?: YouTubeInfo;
@@ -158,7 +159,7 @@ export default function App() {
         archivePage?: number;
         youtubeHasMore?: boolean;
         youtubeNextToken?: string;
-      };
+      }>(res, 'Search request failed. Please try again.');
       if (seq !== searchSeqRef.current) return;
       if (!res.ok) {
         throw new Error(data.error || 'Search failed.');
@@ -201,12 +202,12 @@ export default function App() {
         archiveRows: '20',
       });
       const res = await fetch(`/api/search?${params.toString()}`);
-      const data = (await res.json()) as {
+      if (seq !== searchSeqRef.current || !res.ok) return;
+      const data = await readJsonResponse<{
         results?: SearchResult[];
         archiveTotalFound?: number;
         archivePage?: number;
-      };
-      if (seq !== searchSeqRef.current || !res.ok) return;
+      }>(res, 'Could not load more results.');
       const incoming = data.results || [];
       setResults((prev) => {
         const existingIds = new Set(prev.map((p) => p.id));
@@ -234,12 +235,12 @@ export default function App() {
         ytToken: youtubeNextToken,
       });
       const res = await fetch(`/api/search?${params.toString()}`);
-      const data = (await res.json()) as {
+      if (seq !== searchSeqRef.current || !res.ok) return;
+      const data = await readJsonResponse<{
         results?: SearchResult[];
         youtubeHasMore?: boolean;
         youtubeNextToken?: string;
-      };
-      if (seq !== searchSeqRef.current || !res.ok) return;
+      }>(res, 'Could not load more videos.');
       const incoming = data.results || [];
       setResults((prev) => {
         const existingIds = new Set(prev.map((p) => p.id));
@@ -266,7 +267,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ queries: lines }),
       });
-      const data = (await res.json()) as { items?: BatchSearchItem[]; error?: string };
+      const data = await readJsonResponse<{ items?: BatchSearchItem[]; error?: string }>(res, 'Batch search failed.');
       if (!res.ok) {
         throw new Error(data.error || 'Batch search failed.');
       }
@@ -394,7 +395,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as ConversionJob & { error?: string };
+      const data = await readJsonResponse<ConversionJob & { error?: string }>(res, 'Could not queue MP3 fetch.');
       if (!res.ok) {
         throw new Error(data.error || 'Could not queue MP3 fetch.');
       }
@@ -458,7 +459,10 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ items: payload }),
         });
-        const data = (await res.json()) as { jobs?: ConversionJob[]; error?: string };
+        const data = await readJsonResponse<{ jobs?: ConversionJob[]; error?: string }>(
+          res,
+          'Could not queue selected tracks.'
+        );
         if (!res.ok) {
           throw new Error(data.error || 'Could not queue selected tracks.');
         }
@@ -808,7 +812,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates),
       });
-      const data = (await res.json()) as LibraryTrack & { error?: string };
+      const data = await readJsonResponse<LibraryTrack & { error?: string }>(res, 'Failed to save tags.');
       if (!res.ok) throw new Error(data.error || 'Failed to save tags.');
       setLibraryTracks((prev) => prev.map((t) => (t.id === id ? data : t)));
       if (activePlayerTrack?.id === id) {

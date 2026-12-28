@@ -35,6 +35,7 @@ import type {
   YouTubeInfo,
 } from '../types';
 import { formatCount, isHearthisLikeUrl, isNozikaLikeUrl, isYouTubeLikeUrl, sourceLabel } from '../lib/format';
+import { readJsonResponse } from '../lib/http';
 import { Artwork } from './Artwork';
 import { ArchiveTracklistPanel } from './ArchiveTracklistPanel';
 import { NozikaTracklistPanel } from './NozikaTracklistPanel';
@@ -248,11 +249,14 @@ export function FetchSearchView({
 
     try {
       const res = await fetch(`/api/archive/${encodeURIComponent(sourceId)}`);
-      const data = await res.json();
+      const data = await readJsonResponse<ArchiveItemDetail & { error?: string }>(
+        res,
+        'Failed to load tracklist.'
+      );
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to load Archive.org tracklist.');
+        throw new Error(data.error || 'Failed to load tracklist.');
       }
-      setArchiveDetails((prev) => ({ ...prev, [sourceId]: data as ArchiveItemDetail }));
+      setArchiveDetails((prev) => ({ ...prev, [sourceId]: data }));
     } catch (err) {
       setArchiveDetailErrors((prev) => ({
         ...prev,
@@ -293,11 +297,14 @@ export function FetchSearchView({
 
     try {
       const res = await fetch(`/api/nozika/${encodeURIComponent(sourceId)}`);
-      const data = await res.json();
+      const data = await readJsonResponse<NozikaAlbumDetail & { error?: string }>(
+        res,
+        'Failed to load playlist.'
+      );
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to load Nozika playlist.');
+        throw new Error(data.error || 'Failed to load playlist.');
       }
-      setNozikaDetails((prev) => ({ ...prev, [sourceId]: data as NozikaAlbumDetail }));
+      setNozikaDetails((prev) => ({ ...prev, [sourceId]: data }));
     } catch (err) {
       setNozikaDetailErrors((prev) => ({
         ...prev,

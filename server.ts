@@ -4298,9 +4298,15 @@ async function startServer(): Promise<void> {
     );
   });
 
+  // Catch unmatched /api routes in both dev and production so they never return HTML
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
   // Error handler for API routes
-  app.use('/api', (err: Error, _req: Request, res: Response, _next: NextFunction) => {
-    res.status(500).json({ error: err.message || 'Server error.' });
+  app.use('/api', (err: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+    const status = typeof err.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    res.status(status).json({ error: err.message || 'Server error.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {

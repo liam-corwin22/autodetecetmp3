@@ -2,6 +2,7 @@ import { useRef, useState, type DragEvent, type FormEvent } from 'react';
 import { Upload, FileAudio, X, Loader2, Play, Pause } from 'lucide-react';
 import type { BitrateOption, ConversionJob, SampleRateOption } from '../types';
 import { formatBytes, parseTimeInput } from '../lib/format';
+import { parseJsonText } from '../lib/http';
 
 interface ConvertFileViewProps {
   defaultBitrate: BitrateOption;
@@ -99,7 +100,7 @@ export function ConvertFileView({
       setUploading(false);
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          const job = JSON.parse(xhr.responseText) as ConversionJob;
+          const job = parseJsonText<ConversionJob>(xhr.responseText, xhr.status, 'Unexpected response from converter.');
           setFile(null);
           setTitle('');
           setArtist('');
@@ -108,15 +109,15 @@ export function ConvertFileView({
           setEndText('');
           setUploadPct(0);
           onJobCreated(job);
-        } catch {
-          setError('Unexpected response from converter.');
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Unexpected response from converter.');
         }
       } else {
         try {
-          const parsed = JSON.parse(xhr.responseText) as { error?: string };
+          const parsed = parseJsonText<{ error?: string }>(xhr.responseText, xhr.status, 'Upload failed.');
           setError(parsed.error || 'Upload failed.');
-        } catch {
-          setError('Upload failed.');
+        } catch (err) {
+          setError(err instanceof Error ? err.message : 'Upload failed.');
         }
       }
     };
