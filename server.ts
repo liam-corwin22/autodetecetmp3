@@ -245,6 +245,9 @@ const LIBRIVOX_ID_RE = /^\d{1,10}$/;
 
 const jobs = new Map<string, ConversionJob>();
 let ffmpegAvailable = false;
+let ffmpegBin = 'ffmpeg';
+let ffprobeBin = 'ffprobe';
+let ffmpegSource: 'env' | 'system' | 'bundled' | 'missing' = 'missing';
 let ytDlpAvailable = false;
 const YT_DLP_BIN = process.env.YT_DLP_PATH?.trim() || 'yt-dlp';
 
@@ -501,12 +504,69 @@ function updateJob(id: string, patch: Partial<ConversionJob>): void {
   }
 }
 
-async function detectFfmpeg(): Promise<boolean> {
+async function testBinary(bin: string, args: string[] = ['-version']): Promise<boolean> {
+  if (!bin) return false;
   return new Promise((resolve) => {
-    const proc = spawn('ffmpeg', ['-version'], { shell: false });
+    const proc = spawn(bin, args, { shell: false });
     proc.on('error', () => resolve(false));
     proc.on('close', (code) => resolve(code === 0));
   });
+}
+
+async function resolveFfmpeg(): Promise<{
+  available: boolean;
+  ffmpeg: string;
+  ffprobe: string;
+  source: 'env' | 'system' | 'bundled' | 'missing';
+}> {
+  const envFfmpeg = process.env.FFMPEG_PATH?.trim();
+  const envFfprobe = process.env.FFPROBE_PATH?.trim();
+
+  let chosenFfmpeg = '';
+  let source: 'env' | 'system' | 'bundled' | 'missing' = 'missing';
+
+  if (envFfmpeg && (await testBinary(envFfmpeg))) {
+    chosenFfmpeg = envFfmpeg;
+    source = 'env';
+  } else if (await testBinary('ffmpeg')) {
+    chosenFfmpeg = 'ffmpeg';
+    source = 'system';
+  } else {
+    try {
+      const mod = (await import('ffmpeg-static')) as { default?: string | null };
+      const staticPath = typeof mod.default === 'string' ? mod.default : '';
+      if (staticPath && (await testBinary(staticPath))) {
+        chosenFfmpeg = staticPath;
+        source = 'bundled';
+      }
+    } catch {
+      // Ignore if optional static binary is unavailable
+    }
+  }
+
+  let chosenFfprobe = 'ffprobe';
+  if (envFfprobe && (await testBinary(envFfprobe))) {
+    chosenFfprobe = envFfprobe;
+  } else if (await testBinary('ffprobe')) {
+    chosenFfprobe = 'ffprobe';
+  } else {
+    try {
+      const mod = (await import('ffprobe-static')) as { default?: { path?: string }; path?: string };
+      const staticPath = mod.default?.path || mod.path || '';
+      if (staticPath && (await testBinary(staticPath))) {
+        chosenFfprobe = staticPath;
+      }
+    } catch {
+      // Ignore if optional static binary is unavailable
+    }
+  }
+
+  return {
+    available: Boolean(chosenFfmpeg),
+    ffmpeg: chosenFfmpeg || 'ffmpeg',
+    ffprobe: chosenFfprobe,
+    source,
+  };
 }
 
 async function detectYtDlp(): Promise<boolean> {
@@ -648,7 +708,7 @@ async function downloadYouTubeWithYoutubei(
 async function probeDurationSec(filePath: string): Promise<number> {
   return new Promise((resolve) => {
     const proc = spawn(
-      'ffprobe',
+      ffprobeBin,
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
       { shell: false }
     );
@@ -675,7 +735,7 @@ async function probeAudioStreams(
 ): Promise<{ formatName: string; durationSec: number; audioCodec: string; videoCodec: string }> {
   return new Promise((resolve) => {
     const proc = spawn(
-      'ffprobe',
+      ffprobeBin,
       [
         '-v',
         'error',
@@ -754,7 +814,7 @@ async function runFfmpeg(
   onProgress?: (pct: number) => void
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const proc = spawn('ffmpeg', args, { shell: false });
+    const proc = spawn(ffmpegBin, args, { shell: false });
     let stderrTail = '';
     let settled = false;
     const timer = setTimeout(() => {
@@ -802,6 +862,37 @@ function pushId3MetadataArgs(
   if (meta.year) args.push('-metadata', `date=${meta.year}`);
 }
 
+async function normalizeCoverToBaselineJpeg(inputPath: string, outJpgPath: string): Promise<boolean> {
+  try {
+    await runFfmpeg([
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      inputPath,
+      '-map',
+      '0:v:0',
+      '-frames:v',
+      '1',
+      '-c:v',
+      'mjpeg',
+      '-pix_fmt',
+      'yuvj420p',
+      '-vf',
+      'scale=min(640\\,iw):-2',
+      '-q:v',
+      '3',
+      outJpgPath,
+    ]);
+    const st = await fsp.stat(outJpgPath).catch(() => null);
+    return Boolean(st && st.size > 100);
+  } catch {
+    await safeUnlink(outJpgPath);
+    return false;
+  }
+}
+
 async function transcodeToMp3(options: {
   inputPath: string;
   outputPath: string;
@@ -819,14 +910,22 @@ async function transcodeToMp3(options: {
       ? options.endSec - (options.startSec ?? 0)
       : Math.max(0, (options.expectedDurationSec ?? 0) - (options.startSec ?? 0));
 
+  let normalizedCoverPath: string | undefined;
+  if (options.coverImagePath) {
+    const jpgTmp = safeResolveIn(TMP_DIR, `cover-norm-${crypto.randomUUID()}.jpg`);
+    if (jpgTmp && (await normalizeCoverToBaselineJpeg(options.coverImagePath, jpgTmp))) {
+      normalizedCoverPath = jpgTmp;
+    }
+  }
+
   const buildArgs = (withCover: boolean): string[] => {
     const args: string[] = ['-y', '-hide_banner', '-loglevel', 'info'];
     if (options.startSec !== undefined && options.startSec > 0) {
       args.push('-ss', String(options.startSec));
     }
     args.push('-i', options.inputPath);
-    if (withCover && options.coverImagePath) {
-      args.push('-i', options.coverImagePath);
+    if (withCover && normalizedCoverPath) {
+      args.push('-i', normalizedCoverPath);
     }
     if (
       options.endSec !== undefined &&
@@ -838,19 +937,13 @@ async function transcodeToMp3(options: {
     }
     args.push('-map_metadata', '-1', '-map_chapters', '-1');
     args.push('-map', '0:a:0');
-    if (withCover && options.coverImagePath) {
-      args.push('-map', '1:v:0');
+    if (withCover && normalizedCoverPath) {
+      // Single-frame baseline JPEG already prepared; copy cleanly without -frames:v 1 (which truncates audio in FFmpeg 7)
       args.push(
+        '-map',
+        '1:v:0',
         '-c:v',
-        'mjpeg',
-        '-pix_fmt',
-        'yuvj420p',
-        '-vf',
-        'scale=min(640\\,iw):-2',
-        '-frames:v',
-        '1',
-        '-q:v',
-        '3',
+        'copy',
         '-disposition:v:0',
         'attached_pic',
         '-metadata:s:v',
@@ -880,19 +973,23 @@ async function transcodeToMp3(options: {
     return args;
   };
 
-  if (options.coverImagePath) {
-    try {
-      await runFfmpeg(buildArgs(true), effectiveDuration, options.onProgress);
-      if (await isValidMp3File(options.outputPath)) {
-        return;
+  try {
+    if (normalizedCoverPath) {
+      try {
+        await runFfmpeg(buildArgs(true), effectiveDuration, options.onProgress);
+        if (await isValidMp3File(options.outputPath)) {
+          return;
+        }
+        await safeUnlink(options.outputPath);
+      } catch {
+        // Retry cleanly without cover art if an upstream image is malformed or unsupported
+        await safeUnlink(options.outputPath);
       }
-      await safeUnlink(options.outputPath);
-    } catch {
-      // Retry cleanly without cover art if an upstream image is malformed or unsupported
-      await safeUnlink(options.outputPath);
     }
+    await runFfmpeg(buildArgs(false), effectiveDuration, options.onProgress);
+  } finally {
+    await safeUnlink(normalizedCoverPath);
   }
-  await runFfmpeg(buildArgs(false), effectiveDuration, options.onProgress);
 }
 
 async function fetchImageBufferSafe(thumbnailUrl: string): Promise<{ buf: Buffer; mime: string } | undefined> {
@@ -931,39 +1028,28 @@ async function remuxId3TagsWithFfmpeg(
         ? 'transcode'
         : 'none';
 
+  let transcodedCoverJpg: string | undefined;
+  if (coverMode === 'transcode') {
+    const jpgTmp = safeResolveIn(TMP_DIR, `retag-cover-${crypto.randomUUID()}.jpg`);
+    if (jpgTmp && (await normalizeCoverToBaselineJpeg(mp3Path, jpgTmp))) {
+      transcodedCoverJpg = jpgTmp;
+    }
+  }
+
   const runRemux = async (mode: 'copy' | 'transcode' | 'none'): Promise<void> => {
-    const args: string[] = [
-      '-y',
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-i',
-      mp3Path,
-      '-map_metadata',
-      '-1',
-      '-map_chapters',
-      '-1',
-      '-map',
-      '0:a:0',
-      '-c:a',
-      'copy',
-    ];
+    const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error', '-i', mp3Path];
+    if (mode === 'transcode' && transcodedCoverJpg) {
+      args.push('-i', transcodedCoverJpg);
+    }
+    args.push('-map_metadata', '-1', '-map_chapters', '-1', '-map', '0:a:0', '-c:a', 'copy');
     if (mode === 'copy') {
       args.push('-map', '0:v:0', '-c:v', 'copy', '-disposition:v:0', 'attached_pic');
-    } else if (mode === 'transcode') {
+    } else if (mode === 'transcode' && transcodedCoverJpg) {
       args.push(
         '-map',
-        '0:v:0',
+        '1:v:0',
         '-c:v',
-        'mjpeg',
-        '-pix_fmt',
-        'yuvj420p',
-        '-vf',
-        'scale=min(640\\,iw):-2',
-        '-frames:v',
-        '1',
-        '-q:v',
-        '3',
+        'copy',
         '-disposition:v:0',
         'attached_pic',
         '-metadata:s:v',
@@ -981,17 +1067,10 @@ async function remuxId3TagsWithFfmpeg(
   };
 
   try {
-    if (coverMode === 'transcode') {
-      try {
-        await runRemux('transcode');
-      } catch {
-        await runRemux('none');
-      }
-    } else {
-      await runRemux(coverMode);
-    }
+    const activeMode = coverMode === 'transcode' && !transcodedCoverJpg ? 'none' : coverMode;
+    await runRemux(activeMode);
     if (!(await isValidMp3File(tempOut))) {
-      if (coverMode !== 'none') {
+      if (activeMode !== 'none') {
         await safeUnlink(tempOut);
         await runRemux('none');
       }
@@ -1003,6 +1082,8 @@ async function remuxId3TagsWithFfmpeg(
   } catch (err) {
     await safeUnlink(tempOut);
     throw err;
+  } finally {
+    await safeUnlink(transcodedCoverJpg);
   }
 }
 
@@ -3088,7 +3169,11 @@ const upload = multer({
 
 async function startServer(): Promise<void> {
   await ensureDirs();
-  ffmpegAvailable = await detectFfmpeg();
+  const ff = await resolveFfmpeg();
+  ffmpegAvailable = ff.available;
+  ffmpegBin = ff.ffmpeg;
+  ffprobeBin = ff.ffprobe;
+  ffmpegSource = ff.source;
   ytDlpAvailable = await detectYtDlp();
 
   const app = express();
@@ -3106,6 +3191,7 @@ async function startServer(): Promise<void> {
     res.json({
       ok: true,
       ffmpeg: ffmpegAvailable,
+      ffmpegSource,
       ytDlp: ytDlpAvailable,
       youtubeEngines: {
         ytDlp: ytDlpAvailable,
@@ -4076,7 +4162,7 @@ async function startServer(): Promise<void> {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `SoundFetch server listening on http://localhost:${PORT} (ffmpeg: ${ffmpegAvailable ? 'available' : 'missing'}, yt-dlp: ${ytDlpAvailable ? 'available' : 'missing'})`
+      `SoundFetch server listening on http://localhost:${PORT} (ffmpeg: ${ffmpegAvailable ? ffmpegSource : 'missing'}, yt-dlp: ${ytDlpAvailable ? 'available' : 'missing'})`
     );
   });
 
