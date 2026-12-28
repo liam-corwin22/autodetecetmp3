@@ -377,6 +377,9 @@ export default function App() {
           durationSec: item.durationSec,
           bitrate: defaultBitrate,
         });
+        if (item.source === 'youtube') {
+          setActiveView('queue');
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to start fetch.', 'error');
       }

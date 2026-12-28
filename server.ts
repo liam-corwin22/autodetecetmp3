@@ -11,6 +11,7 @@ import multer from 'multer';
 import NodeID3 from 'node-id3';
 import yts from 'yt-search';
 import { Ytdl } from '@distube/ytdl-core';
+import { Innertube } from 'youtubei.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_ROOT = process.cwd();
@@ -472,9 +473,12 @@ async function downloadYouTubeWithYtDlp(
   const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const args = [
     '--no-config',
+    '--no-cache-dir',
     '--no-playlist',
     '--no-exec',
     '--no-warnings',
+    '--js-runtimes',
+    'node',
     '--newline',
     '--force-overwrites',
     '--max-filesize',
@@ -531,6 +535,58 @@ async function downloadYouTubeWithYtDlp(
       }
     });
   });
+  const stat = await fsp.stat(destPath).catch(() => null);
+  if (!stat || stat.size === 0) {
+    throw new Error('yt-dlp did not write any audio data for this video.');
+  }
+}
+
+let cachedInnertube: Innertube | null = null;
+async function getInnertube(): Promise<Innertube> {
+  if (!cachedInnertube) {
+    cachedInnertube = await Innertube.create({ generate_session_locally: true });
+  }
+  return cachedInnertube;
+}
+
+async function downloadYouTubeWithYoutubei(
+  videoId: string,
+  destPath: string,
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  if (!YT_ID_RE.test(videoId)) {
+    throw new Error('Invalid YouTube video ID.');
+  }
+  const yt = await getInnertube();
+  const info = await yt.getBasicInfo(videoId, { client: 'IOS' });
+  const status = String(info.playability_status?.status || '');
+  const reason = String(info.playability_status?.reason || '').trim();
+  if (info.basic_info?.is_live) {
+    throw new Error('This live stream recording is not available.');
+  }
+  if (status && status !== 'OK') {
+    throw new Error(reason || `YouTube video is unavailable (${status}).`);
+  }
+  const adaptive = info.streaming_data?.adaptive_formats || [];
+  const audioFormats = adaptive
+    .filter((f) => f.has_audio && !f.has_video && typeof f.url === 'string' && f.url.length > 0)
+    .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+  const best = audioFormats[0];
+  if (!best?.url) {
+    throw new Error('youtubei.js did not return a direct audio stream URL.');
+  }
+  await downloadToFileWithProgress(
+    best.url,
+    destPath,
+    ['.googlevideo.com'],
+    onProgress,
+    { 'User-Agent': 'com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)' },
+    true
+  );
+  const stat = await fsp.stat(destPath).catch(() => null);
+  if (!stat || stat.size === 0) {
+    throw new Error('youtubei.js did not write any audio data for this video.');
+  }
 }
 
 async function probeDurationSec(filePath: string): Promise<number> {
@@ -2190,38 +2246,88 @@ async function runFetchJob(job: ConversionJob, meta: {
       );
     } else if (job.source === 'youtube') {
       if (!YT_ID_RE.test(job.sourceId)) throw new Error('Invalid YouTube video ID.');
-      if (ytDlpAvailable) {
-        updateJob(job.id, { progress: 14, message: 'Fetching audio stream with yt-dlp...' });
-        await downloadYouTubeWithYtDlp(job.sourceId, tempInput, (pct) => {
-          updateJob(job.id, {
-            progress: 14 + Math.round(pct * 0.3),
-            message: `Downloading audio via yt-dlp (${pct}%)...`,
+      const errors: string[] = [];
+      let downloaded = false;
+
+      // Engine 1: yt-dlp (primary when installed, preinstalled in Coolify Docker image)
+      if (ytDlpAvailable && !downloaded) {
+        try {
+          updateJob(job.id, { progress: 14, message: 'Fetching audio stream with yt-dlp...' });
+          await downloadYouTubeWithYtDlp(job.sourceId, tempInput, (pct) => {
+            updateJob(job.id, {
+              progress: 14 + Math.round(pct * 0.3),
+              message: `Downloading audio via yt-dlp (${pct}%)...`,
+            });
           });
-        });
-        updateJob(job.id, { progress: 44, message: 'Downloaded audio stream with yt-dlp.' });
-      } else {
-        const ytdl = new Ytdl();
-        const cookie = process.env.YOUTUBE_COOKIE?.trim();
-        if (cookie) {
-          try {
-            ytdl.setCookie(cookie);
-          } catch {
-            // Proceed without cookie if malformed
+          updateJob(job.id, { progress: 44, message: 'Downloaded audio stream with yt-dlp.' });
+          downloaded = true;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : 'yt-dlp failed';
+          errors.push(`yt-dlp: ${msg}`);
+          if (/live stream|live event/i.test(msg)) throw e;
+          await safeUnlink(tempInput);
+        }
+      }
+
+      // Engine 2: @distube/ytdl-core (pure Node.js)
+      if (!downloaded) {
+        try {
+          const ytdl = new Ytdl();
+          const cookie = process.env.YOUTUBE_COOKIE?.trim();
+          if (cookie) {
+            try {
+              ytdl.setCookie(cookie);
+            } catch {
+              // Proceed without cookie if malformed
+            }
           }
+          updateJob(job.id, { progress: 18, message: 'Resolving YouTube audio (ytdl-core)...' });
+          const info = await ytdl.getInfo(job.sourceId);
+          const audioFormats = (info.formats || []).filter((f) => f.hasAudio && !f.hasVideo);
+          if (audioFormats.length === 0) {
+            throw new Error('No audio-only stream was returned for this video.');
+          }
+          const stream = ytdl.download(info, {
+            quality: 'highestaudio',
+            filter: { hasAudio: true, hasVideo: false },
+          });
+          const out = fs.createWriteStream(tempInput);
+          await pipeline(stream as unknown as NodeJS.ReadableStream, out);
+          const stat = await fsp.stat(tempInput).catch(() => null);
+          if (!stat || stat.size === 0) {
+            throw new Error('ytdl-core wrote an empty audio stream.');
+          }
+          updateJob(job.id, { progress: 44, message: 'Downloaded YouTube audio stream (ytdl-core).' });
+          downloaded = true;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : 'ytdl-core failed';
+          errors.push(`ytdl-core: ${msg}`);
+          if (/live stream|live event/i.test(msg)) throw e;
+          await safeUnlink(tempInput);
         }
-        updateJob(job.id, { progress: 18, message: 'Resolving YouTube audio stream...' });
-        const info = await ytdl.getInfo(job.sourceId);
-        const audioFormats = (info.formats || []).filter((f) => f.hasAudio && !f.hasVideo);
-        if (audioFormats.length === 0) {
-          throw new Error('No audio-only stream was returned for this video.');
+      }
+
+      // Engine 3: youtubei.js (Innertube IOS client, direct audio/mp4 stream)
+      if (!downloaded) {
+        try {
+          updateJob(job.id, { progress: 22, message: 'Trying backup engine (youtubei.js)...' });
+          await downloadYouTubeWithYoutubei(job.sourceId, tempInput, (pct) => {
+            updateJob(job.id, {
+              progress: 22 + Math.round(pct * 0.22),
+              message: `Downloading audio via youtubei.js (${pct}%)...`,
+            });
+          });
+          updateJob(job.id, { progress: 44, message: 'Downloaded YouTube audio stream (youtubei.js).' });
+          downloaded = true;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : 'youtubei.js failed';
+          errors.push(`youtubei.js: ${msg}`);
+          await safeUnlink(tempInput);
         }
-        const stream = ytdl.download(info, {
-          quality: 'highestaudio',
-          filter: { hasAudio: true, hasVideo: false },
-        });
-        const out = fs.createWriteStream(tempInput);
-        await pipeline(stream as unknown as NodeJS.ReadableStream, out);
-        updateJob(job.id, { progress: 44, message: 'Downloaded YouTube audio stream.' });
+      }
+
+      if (!downloaded) {
+        throw new Error(errors.join(' | ') || 'All YouTube download engines failed for this video.');
       }
     } else {
       throw new Error('Unsupported source.');
@@ -2247,15 +2353,22 @@ async function runFetchJob(job: ConversionJob, meta: {
     });
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'Unexpected fetch error.';
-    const isBotBlocked = /not a bot|sign in|confirm|unavailable/i.test(rawMsg);
+    const isBotBlocked = /not a bot|sign in to confirm|confirm you.?re not/i.test(rawMsg);
+    const isLiveStream = /live stream|live event/i.test(rawMsg);
     const cleanQuery = `${job.title} ${job.artist !== 'YouTube Channel' ? job.artist : ''}`.trim();
     updateJob(job.id, {
       status: 'failed',
       progress: 0,
-      message: isBotBlocked ? 'YouTube blocked direct server download' : 'Fetch failed',
-      error: isBotBlocked
-        ? 'YouTube requested bot verification for this server IP. Search for a matching MP3 from Audius or Archive.org, or upload a downloaded video/audio file to convert it to MP3.'
-        : rawMsg,
+      message: isLiveStream
+        ? 'Live stream cannot be converted to MP3'
+        : isBotBlocked
+          ? 'YouTube blocked direct server download'
+          : 'Fetch failed',
+      error: isLiveStream
+        ? 'This YouTube link is a live stream, not a finished video, so it cannot be fetched as an MP3 file.'
+        : isBotBlocked
+          ? 'YouTube requested bot verification ("Sign in to confirm you\'re not a bot") for this server IP. Some videos succeed while others are blocked. Try a matching MP3 from Audius, Hearthis, ccMixter, Archive.org, Nozika, or Podcasts, or convert a local file.'
+          : rawMsg,
       suggestedQuery: job.source === 'youtube' ? cleanQuery : undefined,
     });
   } finally {
@@ -2370,6 +2483,11 @@ async function startServer(): Promise<void> {
       ok: true,
       ffmpeg: ffmpegAvailable,
       ytDlp: ytDlpAvailable,
+      youtubeEngines: {
+        ytDlp: ytDlpAvailable,
+        ytdlCore: true,
+        youtubeiJs: true,
+      },
       youtubeCookieConfigured: Boolean(process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim()),
     });
   });

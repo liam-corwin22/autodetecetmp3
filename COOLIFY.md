@@ -1,6 +1,6 @@
 # Deploying SoundFetch to Coolify (via GitHub)
 
-This repository is pre-configured for **Coolify** using Docker, with **`ffmpeg`**, **`python3`**, and **`yt-dlp`** installed automatically during the image build.
+This repository is pre-configured for **Coolify** using Docker, with **`ffmpeg`**, **`python3`**, and **`yt-dlp`** installed automatically during the image build. YouTube audio extraction uses a 3-engine fallback chain (**`yt-dlp`** → **`@distube/ytdl-core`** → **`youtubei.js`**), then converts to MP3 with **`ffmpeg`** and embeds ID3v2 tags with **`node-id3`**.
 
 ## Option 1: Dockerfile Build Pack (Recommended)
 
@@ -37,6 +37,11 @@ Visit `https://<your-domain>/api/health` — you should see:
   "ok": true,
   "ffmpeg": true,
   "ytDlp": true,
+  "youtubeEngines": {
+    "ytDlp": true,
+    "ytdlCore": true,
+    "youtubeiJs": true
+  },
   "youtubeCookieConfigured": false
 }
 ```
