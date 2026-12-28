@@ -20,15 +20,31 @@ interface ArtworkProps {
   className?: string;
 }
 
+function normalizeArtworkSrc(src?: string): string | undefined {
+  if (!src) return undefined;
+  try {
+    const u = new URL(src);
+    const m = u.pathname.match(/^\/content\/([A-Za-z0-9]{20,100})\/(150x150|480x480|1000x1000)\.jpg$/);
+    if (m && u.hostname !== 'discoveryprovider.audius.co') {
+      return `https://discoveryprovider.audius.co/content/${m[1]}/${m[2]}.jpg`;
+    }
+    return src;
+  } catch {
+    return src;
+  }
+}
+
 export function Artwork({ src, alt, seed = 'track', className = 'w-12 h-12 rounded-md' }: ArtworkProps) {
   const [failed, setFailed] = useState(false);
 
+  const normalizedSrc = normalizeArtworkSrc(src);
+
   useEffect(() => {
     setFailed(false);
-  }, [src]);
+  }, [normalizedSrc]);
 
   const fallback = pickFallback(seed || alt);
-  const resolved = !src || failed ? fallback : src;
+  const resolved = !normalizedSrc || failed ? fallback : normalizedSrc;
 
   return (
     <div className={`relative overflow-hidden bg-slate-200 dark:bg-[#1A1F2A] shrink-0 ${className}`}>

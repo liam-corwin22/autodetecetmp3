@@ -738,6 +738,16 @@ async function safeUnlink(filePath: string | null | undefined): Promise<void> {
   }
 }
 
+function normalizeAudiusArtworkUrl(raw: string): string {
+  const safe = assertSafeHttpsUrl(raw);
+  if (!safe) return '';
+  const m = safe.pathname.match(/^\/content\/([A-Za-z0-9]{20,100})\/(150x150|480x480|1000x1000)\.jpg$/);
+  if (m) {
+    return `${AUDIUS_API_BASE.replace(/\/v1$/, '')}/content/${m[1]}/${m[2]}.jpg`;
+  }
+  return safe.toString();
+}
+
 async function searchAudius(query: string): Promise<SearchResult[]> {
   try {
     const url = `${AUDIUS_API_BASE}/tracks/search?query=${encodeURIComponent(query)}&app_name=${AUDIUS_APP_NAME}&limit=12`;
@@ -765,7 +775,7 @@ async function searchAudius(query: string): Promise<SearchResult[]> {
         const trackId = String(item.id);
         const dur = Number(item.duration || 0);
         const thumb = item.artwork?.['480x480'] || item.artwork?.['150x150'] || item.artwork?.['1000x1000'] || '';
-        const safeThumb = assertSafeHttpsUrl(thumb)?.toString() || '';
+        const safeThumb = thumb ? normalizeAudiusArtworkUrl(thumb) : '';
         return {
           id: `audius:${trackId}`,
           source: 'audius',
