@@ -49,6 +49,8 @@ interface SearchResult {
   nozikaIndex?: number;
   previewUrl?: string;
   directMp3Available: boolean;
+  isLive?: boolean;
+  viewsText?: string;
 }
 
 interface NozikaTrackItem {
@@ -249,6 +251,18 @@ const YT_DLP_BIN = process.env.YT_DLP_PATH?.trim() || 'yt-dlp';
 async function ensureDirs(): Promise<void> {
   await fsp.mkdir(LIBRARY_DIR, { recursive: true });
   await fsp.mkdir(TMP_DIR, { recursive: true });
+  // Remove orphaned temp files left behind by previous interrupted runs
+  try {
+    const entries = await fsp.readdir(TMP_DIR);
+    await Promise.all(
+      entries.map(async (name) => {
+        const full = safeResolveIn(TMP_DIR, name);
+        if (full) await safeUnlink(full);
+      })
+    );
+  } catch {
+    // Ignore cleanup errors on startup
+  }
 }
 
 function safeResolveIn(baseDir: string, fileName: string): string | null {
@@ -365,19 +379,45 @@ function formatDuration(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function sliceCodePoints(str: string, maxLen: number): string {
+  const chars = Array.from(str);
+  return chars.length > maxLen ? chars.slice(0, maxLen).join('') : str;
+}
+
 function sanitizeText(val: unknown, maxLen: number, fallback = ''): string {
   if (typeof val !== 'string') return fallback;
-  return val.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, maxLen) || fallback;
+  return sliceCodePoints(val.replace(/[\x00-\x1f\x7f]/g, ' ').trim(), maxLen) || fallback;
 }
+
+function decodeMulterOriginalName(raw: string): string {
+  if (!raw) return '';
+  // Multer/busboy decodes non-ASCII multipart filenames as latin1 by default
+  const hasHighByte = /[\x80-\xff]/.test(raw);
+  const hasWideChar = /[^\x00-\xff]/.test(raw);
+  if (hasHighByte && !hasWideChar) {
+    const decoded = Buffer.from(raw, 'latin1').toString('utf8');
+    if (!decoded.includes('\ufffd')) return decoded;
+  }
+  return raw;
+}
+
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 function sanitizeDownloadFilename(artist: string, title: string): string {
   const combined = artist && artist !== 'Unknown Artist' ? `${artist} - ${title}` : title;
-  const safe = combined
-    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 120);
-  return `${safe || 'soundfetch-track'}.mp3`;
+  let safe = sliceCodePoints(
+    combined
+      .replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim(),
+    120
+  )
+    .replace(/[. ]+$/, '')
+    .trim();
+  if (!safe || WINDOWS_RESERVED_NAME_RE.test(safe)) {
+    safe = safe ? `_${safe}` : 'soundfetch-track';
+  }
+  return `${safe}.mp3`;
 }
 
 function normalizeBitrate(value: unknown): BitrateOption {
@@ -405,6 +445,21 @@ function toPublicTrack(raw: RawLibraryEntry): LibraryTrack {
     streamUrl: `/api/library/${raw.id}/stream`,
     downloadUrl: `/api/library/${raw.id}/download`,
   };
+}
+
+let libraryLockChain: Promise<void> = Promise.resolve();
+async function withLibraryLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = libraryLockChain;
+  let release!: () => void;
+  libraryLockChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 async function readLibraryDb(): Promise<RawLibraryEntry[]> {
@@ -480,6 +535,7 @@ async function downloadYouTubeWithYtDlp(
     '--js-runtimes',
     'node',
     '--newline',
+    '--no-part',
     '--force-overwrites',
     '--max-filesize',
     '150M',
@@ -614,6 +670,138 @@ function parseFfmpegTimeSeconds(stderrChunk: string): number | null {
   return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
 }
 
+async function probeAudioStreams(
+  filePath: string
+): Promise<{ formatName: string; durationSec: number; audioCodec: string; videoCodec: string }> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_name,codec_type:format=format_name,duration',
+        '-of',
+        'json',
+        filePath,
+      ],
+      { shell: false }
+    );
+    let out = '';
+    proc.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+    });
+    proc.on('error', () => resolve({ formatName: '', durationSec: 0, audioCodec: '', videoCodec: '' }));
+    proc.on('close', (code) => {
+      if (code !== 0) {
+        resolve({ formatName: '', durationSec: 0, audioCodec: '', videoCodec: '' });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(out) as {
+          format?: { format_name?: string; duration?: string };
+          streams?: Array<{ codec_name?: string; codec_type?: string }>;
+        };
+        const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+        const audio = streams.find((s) => s.codec_type === 'audio');
+        const video = streams.find((s) => s.codec_type === 'video');
+        const dur = Number(parsed.format?.duration || 0);
+        resolve({
+          formatName: String(parsed.format?.format_name || '').toLowerCase(),
+          durationSec: Number.isFinite(dur) && dur > 0 ? dur : 0,
+          audioCodec: String(audio?.codec_name || '').toLowerCase(),
+          videoCodec: String(video?.codec_name || '').toLowerCase(),
+        });
+      } catch {
+        resolve({ formatName: '', durationSec: 0, audioCodec: '', videoCodec: '' });
+      }
+    });
+  });
+}
+
+async function isValidMp3File(filePath: string): Promise<boolean> {
+  const info = await probeAudioStreams(filePath);
+  if (info.audioCodec !== 'mp3' || info.formatName !== 'mp3' || info.durationSec <= 0) {
+    return false;
+  }
+  // Reject unsupported embedded artwork codecs (e.g. WebP) that break Windows Media Player
+  if (info.videoCodec && info.videoCodec !== 'mjpeg' && info.videoCodec !== 'png') {
+    return false;
+  }
+  return true;
+}
+
+async function hasMp3MagicBytes(filePath: string): Promise<boolean> {
+  let fh: fsp.FileHandle | null = null;
+  try {
+    fh = await fsp.open(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const { bytesRead } = await fh.read(buf, 0, 16, 0);
+    if (bytesRead < 3) return false;
+    if (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) return true; // ID3
+    if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true; // MPEG audio frame sync
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await fh?.close();
+  }
+}
+
+async function runFfmpeg(
+  args: string[],
+  effectiveDuration = 0,
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { shell: false });
+    let stderrTail = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      proc.kill('SIGTERM');
+      reject(new Error('Audio conversion timed out.'));
+    }, 300000);
+    proc.stderr.on('data', (chunk) => {
+      const text = chunk.toString();
+      stderrTail = (stderrTail + text).slice(-1200);
+      if (onProgress && effectiveDuration > 0) {
+        const secs = parseFfmpegTimeSeconds(text);
+        if (secs !== null) {
+          const pct = Math.min(99, Math.max(5, Math.round((secs / effectiveDuration) * 100)));
+          onProgress(pct);
+        }
+      }
+    });
+    proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`FFmpeg failed to start: ${err.message}`));
+    });
+    proc.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`Audio conversion failed (exit ${code}). ${stderrTail.trim().split('\n').pop() || ''}`));
+    });
+  });
+}
+
+function pushId3MetadataArgs(
+  args: string[],
+  meta?: { title?: string; artist?: string; album?: string; genre?: string; year?: string }
+): void {
+  if (!meta) return;
+  if (meta.title) args.push('-metadata', `title=${meta.title}`);
+  if (meta.artist) args.push('-metadata', `artist=${meta.artist}`);
+  if (meta.album) args.push('-metadata', `album=${meta.album}`);
+  if (meta.genre) args.push('-metadata', `genre=${meta.genre}`);
+  if (meta.year) args.push('-metadata', `date=${meta.year}`);
+}
+
 async function transcodeToMp3(options: {
   inputPath: string;
   outputPath: string;
@@ -622,61 +810,89 @@ async function transcodeToMp3(options: {
   startSec?: number;
   endSec?: number;
   expectedDurationSec?: number;
+  coverImagePath?: string;
+  metadata?: { title: string; artist: string; album: string; genre: string; year: string };
   onProgress?: (pct: number) => void;
 }): Promise<void> {
-  const args: string[] = ['-y', '-hide_banner', '-loglevel', 'info'];
-  if (options.startSec !== undefined && options.startSec > 0) {
-    args.push('-ss', String(options.startSec));
-  }
-  args.push('-i', options.inputPath);
-  if (
-    options.endSec !== undefined &&
-    options.endSec > 0 &&
-    (options.startSec === undefined || options.endSec > options.startSec)
-  ) {
-    const clipLen = options.endSec - (options.startSec ?? 0);
-    args.push('-t', String(clipLen));
-  }
-  args.push(
-    '-vn',
-    '-acodec',
-    'libmp3lame',
-    '-b:a',
-    `${options.bitrate}k`,
-    '-ar',
-    String(options.sampleRate),
-    '-ac',
-    '2',
-    '-id3v2_version',
-    '3',
-    options.outputPath
-  );
-
   const effectiveDuration =
     options.endSec !== undefined && options.endSec > (options.startSec ?? 0)
       ? options.endSec - (options.startSec ?? 0)
       : Math.max(0, (options.expectedDurationSec ?? 0) - (options.startSec ?? 0));
 
-  await new Promise<void>((resolve, reject) => {
-    const proc = spawn('ffmpeg', args, { shell: false });
-    let stderrTail = '';
-    proc.stderr.on('data', (chunk) => {
-      const text = chunk.toString();
-      stderrTail = (stderrTail + text).slice(-1200);
-      if (options.onProgress && effectiveDuration > 0) {
-        const secs = parseFfmpegTimeSeconds(text);
-        if (secs !== null) {
-          const pct = Math.min(99, Math.max(5, Math.round((secs / effectiveDuration) * 100)));
-          options.onProgress(pct);
-        }
+  const buildArgs = (withCover: boolean): string[] => {
+    const args: string[] = ['-y', '-hide_banner', '-loglevel', 'info'];
+    if (options.startSec !== undefined && options.startSec > 0) {
+      args.push('-ss', String(options.startSec));
+    }
+    args.push('-i', options.inputPath);
+    if (withCover && options.coverImagePath) {
+      args.push('-i', options.coverImagePath);
+    }
+    if (
+      options.endSec !== undefined &&
+      options.endSec > 0 &&
+      (options.startSec === undefined || options.endSec > options.startSec)
+    ) {
+      const clipLen = options.endSec - (options.startSec ?? 0);
+      args.push('-t', String(clipLen));
+    }
+    args.push('-map_metadata', '-1', '-map_chapters', '-1');
+    args.push('-map', '0:a:0');
+    if (withCover && options.coverImagePath) {
+      args.push('-map', '1:v:0');
+      args.push(
+        '-c:v',
+        'mjpeg',
+        '-pix_fmt',
+        'yuvj420p',
+        '-vf',
+        'scale=min(640\\,iw):-2',
+        '-frames:v',
+        '1',
+        '-q:v',
+        '3',
+        '-disposition:v:0',
+        'attached_pic',
+        '-metadata:s:v',
+        'title=Album cover',
+        '-metadata:s:v',
+        'comment=Cover (front)'
+      );
+    } else {
+      args.push('-vn');
+    }
+    args.push(
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      `${options.bitrate}k`,
+      '-ar',
+      String(options.sampleRate),
+      '-ac',
+      '2',
+      '-write_xing',
+      '1',
+      '-id3v2_version',
+      '3'
+    );
+    pushId3MetadataArgs(args, options.metadata);
+    args.push('-f', 'mp3', options.outputPath);
+    return args;
+  };
+
+  if (options.coverImagePath) {
+    try {
+      await runFfmpeg(buildArgs(true), effectiveDuration, options.onProgress);
+      if (await isValidMp3File(options.outputPath)) {
+        return;
       }
-    });
-    proc.on('error', (err) => reject(new Error(`FFmpeg failed to start: ${err.message}`)));
-    proc.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`Audio conversion failed (exit ${code}). ${stderrTail.trim().split('\n').pop() || ''}`));
-    });
-  });
+      await safeUnlink(options.outputPath);
+    } catch {
+      // Retry cleanly without cover art if an upstream image is malformed or unsupported
+      await safeUnlink(options.outputPath);
+    }
+  }
+  await runFfmpeg(buildArgs(false), effectiveDuration, options.onProgress);
 }
 
 async function fetchImageBufferSafe(thumbnailUrl: string): Promise<{ buf: Buffer; mime: string } | undefined> {
@@ -700,10 +916,104 @@ async function fetchImageBufferSafe(thumbnailUrl: string): Promise<{ buf: Buffer
   }
 }
 
+async function remuxId3TagsWithFfmpeg(
+  mp3Path: string,
+  meta: { title: string; artist: string; album: string; genre: string; year: string }
+): Promise<void> {
+  // Keep temp file inside LIBRARY_DIR so atomic rename never hits EXDEV across mounts
+  const tempOut = safeResolveIn(LIBRARY_DIR, `.retag-${crypto.randomUUID()}.mp3.tmp`);
+  if (!tempOut) throw new Error('Could not resolve safe temp path for tag update.');
+  const info = await probeAudioStreams(mp3Path);
+  const coverMode: 'copy' | 'transcode' | 'none' =
+    info.videoCodec === 'mjpeg' || info.videoCodec === 'png'
+      ? 'copy'
+      : info.videoCodec
+        ? 'transcode'
+        : 'none';
+
+  const runRemux = async (mode: 'copy' | 'transcode' | 'none'): Promise<void> => {
+    const args: string[] = [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-i',
+      mp3Path,
+      '-map_metadata',
+      '-1',
+      '-map_chapters',
+      '-1',
+      '-map',
+      '0:a:0',
+      '-c:a',
+      'copy',
+    ];
+    if (mode === 'copy') {
+      args.push('-map', '0:v:0', '-c:v', 'copy', '-disposition:v:0', 'attached_pic');
+    } else if (mode === 'transcode') {
+      args.push(
+        '-map',
+        '0:v:0',
+        '-c:v',
+        'mjpeg',
+        '-pix_fmt',
+        'yuvj420p',
+        '-vf',
+        'scale=min(640\\,iw):-2',
+        '-frames:v',
+        '1',
+        '-q:v',
+        '3',
+        '-disposition:v:0',
+        'attached_pic',
+        '-metadata:s:v',
+        'title=Album cover',
+        '-metadata:s:v',
+        'comment=Cover (front)'
+      );
+    } else {
+      args.push('-vn');
+    }
+    args.push('-write_xing', '1', '-id3v2_version', '3');
+    pushId3MetadataArgs(args, meta);
+    args.push('-f', 'mp3', tempOut);
+    await runFfmpeg(args);
+  };
+
+  try {
+    if (coverMode === 'transcode') {
+      try {
+        await runRemux('transcode');
+      } catch {
+        await runRemux('none');
+      }
+    } else {
+      await runRemux(coverMode);
+    }
+    if (!(await isValidMp3File(tempOut))) {
+      if (coverMode !== 'none') {
+        await safeUnlink(tempOut);
+        await runRemux('none');
+      }
+      if (!(await isValidMp3File(tempOut))) {
+        throw new Error('Retagged output failed MP3 validation.');
+      }
+    }
+    await fsp.rename(tempOut, mp3Path);
+  } catch (err) {
+    await safeUnlink(tempOut);
+    throw err;
+  }
+}
+
 async function writeId3Tags(
   mp3Path: string,
   meta: { title: string; artist: string; album: string; genre: string; year: string; thumbnailUrl?: string }
 ): Promise<void> {
+  if (ffmpegAvailable) {
+    await remuxId3TagsWithFfmpeg(mp3Path, meta);
+    return;
+  }
   const tags: Record<string, unknown> = {
     title: meta.title,
     artist: meta.artist,
@@ -713,7 +1023,8 @@ async function writeId3Tags(
   };
   if (meta.thumbnailUrl) {
     const img = await fetchImageBufferSafe(meta.thumbnailUrl);
-    if (img) {
+    // Avoid image/webp APIC frames which break Windows Media Player (0xC00D36C4)
+    if (img && img.mime !== 'image/webp') {
       tags.image = {
         mime: img.mime,
         type: { id: 3, name: 'front cover' },
@@ -1664,11 +1975,22 @@ async function searchCcmixter(query: string, limit = 8): Promise<SearchResult[]>
 function isAllowedAudioContentType(ct: string | null): boolean {
   if (!ct) return true;
   const lower = ct.toLowerCase();
+  if (
+    lower.includes('text/html') ||
+    lower.includes('text/plain') ||
+    lower.includes('application/json') ||
+    lower.includes('application/xml') ||
+    lower.includes('text/xml')
+  ) {
+    return false;
+  }
   return (
     lower.includes('audio/') ||
     lower.includes('application/octet-stream') ||
     lower.includes('binary/octet-stream') ||
-    lower.includes('video/mp4')
+    lower.includes('application/ogg') ||
+    lower.includes('video/mp4') ||
+    lower.includes('video/webm')
   );
 }
 
@@ -1855,17 +2177,201 @@ async function searchLibriVox(query: string, limit = 6): Promise<SearchResult[]>
   }
 }
 
-async function searchYouTube(query: string): Promise<SearchResult[]> {
+function parseHumanViewCount(raw: string): number {
+  if (!raw) return 0;
+  const cleaned = raw.replace(/,/g, '').trim();
+  const compact = cleaned.match(/(\d+(?:\.\d+)?)\s*([KMB])/i);
+  if (compact) {
+    const num = Number(compact[1]);
+    const unit = compact[2].toUpperCase();
+    const mult = unit === 'B' ? 1_000_000_000 : unit === 'M' ? 1_000_000 : 1_000;
+    return Number.isFinite(num) ? Math.round(num * mult) : 0;
+  }
+  const plain = cleaned.match(/(\d+)/);
+  if (plain) {
+    const num = Number(plain[1]);
+    return Number.isFinite(num) ? num : 0;
+  }
+  return 0;
+}
+
+function parseDurationTextToSec(text: string): number {
+  if (!text) return 0;
+  const parts = text.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts.length === 1 ? parts[0] : 0;
+}
+
+interface YtContinuationEntry {
+  search: Awaited<ReturnType<Innertube['search']>>;
+  query: string;
+  seenIds: Set<string>;
+  createdAt: number;
+}
+
+const ytContinuationCache = new Map<string, YtContinuationEntry>();
+const YT_CONT_TTL_MS = 10 * 60 * 1000;
+const YT_CONT_MAX = 40;
+
+function pruneYtContinuationCache(): void {
+  const now = Date.now();
+  for (const [k, v] of ytContinuationCache.entries()) {
+    if (now - v.createdAt > YT_CONT_TTL_MS) ytContinuationCache.delete(k);
+  }
+  if (ytContinuationCache.size > YT_CONT_MAX) {
+    const oldest = Array.from(ytContinuationCache.entries()).sort((a, b) => a[1].createdAt - b[1].createdAt);
+    for (let i = 0; i < oldest.length - YT_CONT_MAX; i += 1) {
+      ytContinuationCache.delete(oldest[i][0]);
+    }
+  }
+}
+
+function pickBestYtThumbnail(thumbs: Array<{ url?: string; width?: number }> | undefined, videoId: string): string {
+  const fallback = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  if (!Array.isArray(thumbs) || thumbs.length === 0) return fallback;
+  const sorted = [...thumbs]
+    .filter((t) => typeof t?.url === 'string' && t.url.length > 0)
+    .sort((a, b) => Number(b.width || 0) - Number(a.width || 0));
+  for (const t of sorted) {
+    const safe = assertSafeHttpsUrl(t.url!);
+    if (safe) return safe.toString();
+  }
+  return fallback;
+}
+
+function mapInnertubeVideos(videos: unknown[], seenIds: Set<string>): SearchResult[] {
+  const out: SearchResult[] = [];
+  const directReady = Boolean(ytDlpAvailable || (process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim()));
+  for (const raw of videos) {
+    const v = raw as {
+      video_id?: string;
+      id?: string;
+      title?: { toString(): string };
+      author?: { name?: string };
+      duration?: { text?: string; seconds?: number };
+      length_text?: { toString(): string };
+      view_count?: { toString(): string };
+      short_view_count?: { toString(): string };
+      published?: { toString(): string };
+      description_snippet?: { toString(): string };
+      snippets?: Array<{ text?: { toString(): string } }>;
+      thumbnails?: Array<{ url?: string; width?: number }>;
+      is_live?: boolean;
+    };
+    const videoId = String(v.video_id || v.id || '').trim();
+    if (!videoId || !YT_ID_RE.test(videoId) || seenIds.has(videoId)) continue;
+    seenIds.add(videoId);
+
+    const isLive = Boolean(v.is_live);
+    const durTextRaw = String(v.duration?.text || v.length_text?.toString() || '').trim();
+    const durationSec = Number(v.duration?.seconds || 0) || parseDurationTextToSec(durTextRaw);
+    const durationText = isLive ? 'LIVE' : sanitizeText(durTextRaw, 16, durationSec > 0 ? formatDuration(durationSec) : '');
+    const viewStr = String(v.short_view_count?.toString() || v.view_count?.toString() || '').trim();
+    const exactViewStr = String(v.view_count?.toString() || viewStr).trim();
+    const plays = parseHumanViewCount(exactViewStr);
+    const descRaw =
+      v.description_snippet?.toString() ||
+      (Array.isArray(v.snippets) && v.snippets[0]?.text ? v.snippets[0].text.toString() : '');
+
+    out.push({
+      id: `youtube:${videoId}`,
+      source: 'youtube',
+      sourceId: videoId,
+      title: sanitizeText(v.title?.toString(), 200, 'YouTube Video'),
+      artist: sanitizeText(v.author?.name, 120, 'YouTube Channel'),
+      durationSec,
+      durationText,
+      thumbnail: pickBestYtThumbnail(v.thumbnails, videoId),
+      url: `https://www.youtube.com/watch?v=${videoId}`,
+      plays,
+      viewsText: sanitizeText(viewStr, 40),
+      ago: sanitizeText(v.published?.toString(), 40),
+      description: sanitizeText(descRaw, 220),
+      isLive,
+      directMp3Available: !isLive && directReady,
+    });
+  }
+  return out;
+}
+
+async function searchYouTube(
+  query: string,
+  opts?: { pages?: number; continuationToken?: string }
+): Promise<{ results: SearchResult[]; hasMore: boolean; nextToken?: string }> {
+  pruneYtContinuationCache();
+
+  // Continuation page
+  if (opts?.continuationToken && UUID_RE.test(opts.continuationToken)) {
+    const entry = ytContinuationCache.get(opts.continuationToken);
+    if (!entry || entry.query.toLowerCase() !== query.trim().toLowerCase()) {
+      return { results: [], hasMore: false };
+    }
+    try {
+      const nextSearch = await entry.search.getContinuation();
+      const results = mapInnertubeVideos(nextSearch.videos || [], entry.seenIds);
+      const hasMore = Boolean(nextSearch.has_continuation);
+      if (hasMore) {
+        entry.search = nextSearch;
+        entry.createdAt = Date.now();
+        return { results, hasMore: true, nextToken: opts.continuationToken };
+      }
+      ytContinuationCache.delete(opts.continuationToken);
+      return { results, hasMore: false };
+    } catch {
+      ytContinuationCache.delete(opts.continuationToken);
+      return { results: [], hasMore: false };
+    }
+  }
+
+  // Initial search via youtubei.js
+  try {
+    const yt = await getInnertube();
+    const seenIds = new Set<string>();
+    let current = await yt.search(query, { type: 'video' });
+    const collected = mapInnertubeVideos(current.videos || [], seenIds);
+
+    const targetPages = Math.min(3, Math.max(1, opts?.pages ?? 1));
+    for (let p = 1; p < targetPages && current.has_continuation; p += 1) {
+      try {
+        current = await current.getContinuation();
+        collected.push(...mapInnertubeVideos(current.videos || [], seenIds));
+      } catch {
+        break;
+      }
+    }
+
+    let nextToken: string | undefined;
+    const hasMore = Boolean(current.has_continuation);
+    if (hasMore) {
+      nextToken = crypto.randomUUID();
+      ytContinuationCache.set(nextToken, {
+        search: current,
+        query: query.trim(),
+        seenIds,
+        createdAt: Date.now(),
+      });
+      pruneYtContinuationCache();
+    }
+
+    if (collected.length > 0) {
+      return { results: collected, hasMore, nextToken };
+    }
+  } catch {
+    // Fallback to yt-search below
+  }
+
   try {
     const res = await yts(query);
-    return (res.videos || [])
+    const results = (res.videos || [])
       .filter((v) => v.videoId && YT_ID_RE.test(v.videoId))
-      .slice(0, 10)
+      .slice(0, 20)
       .map((v) => ({
         id: `youtube:${v.videoId}`,
-        source: 'youtube',
+        source: 'youtube' as const,
         sourceId: v.videoId,
-        title: sanitizeText(v.title, 180, 'YouTube Video'),
+        title: sanitizeText(v.title, 200, 'YouTube Video'),
         artist: sanitizeText(v.author?.name, 120, 'YouTube Channel'),
         durationSec: Number(v.seconds || 0),
         durationText: sanitizeText(v.timestamp, 16, formatDuration(Number(v.seconds || 0))),
@@ -1873,10 +2379,12 @@ async function searchYouTube(query: string): Promise<SearchResult[]> {
         url: `https://www.youtube.com/watch?v=${v.videoId}`,
         plays: Number(v.views || 0),
         ago: sanitizeText(v.ago, 40),
+        description: sanitizeText((v as { description?: string }).description, 220),
         directMp3Available: Boolean(ytDlpAvailable || (process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim())),
       }));
+    return { results, hasMore: false };
   } catch {
-    return [];
+    return { results: [], hasMore: false };
   }
 }
 
@@ -1889,20 +2397,40 @@ async function fetchYouTubeInfo(videoId: string) {
   let durationText = '0:00';
   let views = 0;
   let ago = '';
+  let isLive = false;
 
   try {
-    const v = await yts({ videoId });
-    if (v) {
-      title = sanitizeText(v.title, 200);
-      author = sanitizeText(v.author?.name, 120);
-      thumbnail = assertSafeHttpsUrl(v.thumbnail || thumbnail)?.toString() || thumbnail;
-      durationSec = Number(v.seconds || 0);
-      durationText = sanitizeText(v.timestamp, 16, formatDuration(durationSec));
-      views = Number(v.views || 0);
-      ago = sanitizeText(v.ago, 40);
+    const yt = await getInnertube();
+    const info = await yt.getBasicInfo(videoId);
+    const bi = info.basic_info;
+    if (bi) {
+      title = sanitizeText(bi.title, 200);
+      author = sanitizeText(bi.author, 120);
+      thumbnail = pickBestYtThumbnail(bi.thumbnail as Array<{ url?: string; width?: number }> | undefined, videoId);
+      durationSec = Number(bi.duration || 0);
+      isLive = Boolean(bi.is_live);
+      durationText = isLive ? 'LIVE' : formatDuration(durationSec);
+      views = Number(bi.view_count || 0);
     }
   } catch {
-    // Fall back to oEmbed below
+    // Fall back to yt-search / oEmbed below
+  }
+
+  if (!title) {
+    try {
+      const v = await yts({ videoId });
+      if (v) {
+        title = sanitizeText(v.title, 200);
+        author = sanitizeText(v.author?.name, 120);
+        thumbnail = assertSafeHttpsUrl(v.thumbnail || thumbnail)?.toString() || thumbnail;
+        durationSec = Number(v.seconds || 0);
+        durationText = sanitizeText(v.timestamp, 16, formatDuration(durationSec));
+        views = Number(v.views || 0);
+        ago = sanitizeText(v.ago, 40);
+      }
+    } catch {
+      // Fall back to oEmbed below
+    }
   }
 
   if (!title) {
@@ -1924,11 +2452,13 @@ async function fetchYouTubeInfo(videoId: string) {
   }
 
   const youtubeCookieConfigured = Boolean(process.env.YOUTUBE_COOKIE && process.env.YOUTUBE_COOKIE.trim());
-  const directExtractionNote = ytDlpAvailable
-    ? 'yt-dlp is installed on this server and will be used for direct MP3 extraction.'
-    : youtubeCookieConfigured
-      ? 'Server session configured. You can attempt direct MP3 extraction.'
-      : 'yt-dlp is not installed in this hosted environment and YouTube often blocks datacenter downloads. On your own host server, install yt-dlp for automatic direct support—or search matching MP3 files below or convert a local file.';
+  const directExtractionNote = isLive
+    ? 'This link is an active live stream, so it cannot be saved as a finished MP3 file. Try matching recorded tracks below.'
+    : ytDlpAvailable
+      ? 'yt-dlp is installed on this server and will be used for direct MP3 extraction.'
+      : youtubeCookieConfigured
+        ? 'Server session configured. You can attempt direct MP3 extraction.'
+        : 'Direct extraction uses ytdl-core and youtubei.js here (some videos may require yt-dlp on your own server). You can also pick a matching MP3 stream below.';
   return {
     videoId,
     title: title || `YouTube Video (${videoId})`,
@@ -1937,6 +2467,7 @@ async function fetchYouTubeInfo(videoId: string) {
     durationText,
     views,
     ago,
+    isLive,
     thumbnail,
     url: canonicalUrl,
     youtubeCookieConfigured,
@@ -2021,47 +2552,95 @@ async function finalizeJobToLibrary(params: {
     throw new Error('Could not resolve safe library output path.');
   }
 
-  updateJob(params.jobId, {
-    status: 'converting',
-    progress: 48,
-    message: `Encoding MP3 at ${params.bitrate} kbps...`,
-  });
+  const albumName = params.album || 'SoundFetch Library';
+  let coverTempPath: string | undefined;
 
-  if (ffmpegAvailable) {
-    await transcodeToMp3({
-      inputPath: params.inputPath,
-      outputPath,
-      bitrate: params.bitrate,
-      sampleRate: params.sampleRate,
-      startSec: params.startSec,
-      endSec: params.endSec,
-      expectedDurationSec: params.expectedDurationSec,
-      onProgress: (pct) => {
-        updateJob(params.jobId, {
-          progress: 48 + Math.round(pct * 0.4),
-          message: `Encoding MP3 (${pct}%)...`,
-        });
-      },
+  try {
+    if (params.thumbnail) {
+      const img = await fetchImageBufferSafe(params.thumbnail);
+      if (img) {
+        const ext = img.mime === 'image/png' ? 'png' : img.mime === 'image/webp' ? 'webp' : 'jpg';
+        const resolvedCover = safeResolveIn(TMP_DIR, `cover-${params.jobId}.${ext}`);
+        if (resolvedCover) {
+          await fsp.writeFile(resolvedCover, img.buf);
+          coverTempPath = resolvedCover;
+        }
+      }
+    }
+
+    if (params.startSec !== undefined && params.startSec > 0 && ffmpegAvailable) {
+      const inputInfo = await probeAudioStreams(params.inputPath);
+      if (inputInfo.durationSec > 0 && params.startSec >= inputInfo.durationSec) {
+        throw new Error(
+          `Trim start time (${formatDuration(params.startSec)}) is beyond the end of this audio (${formatDuration(inputInfo.durationSec)}).`
+        );
+      }
+    }
+
+    updateJob(params.jobId, {
+      status: 'converting',
+      progress: 48,
+      message: `Encoding MP3 at ${params.bitrate} kbps with ID3v2.3 tags...`,
     });
-  } else {
-    // Fallback if ffmpeg missing: copy raw MP3
-    await fsp.copyFile(params.inputPath, outputPath);
+
+    if (ffmpegAvailable) {
+      await transcodeToMp3({
+        inputPath: params.inputPath,
+        outputPath,
+        bitrate: params.bitrate,
+        sampleRate: params.sampleRate,
+        startSec: params.startSec,
+        endSec: params.endSec,
+        expectedDurationSec: params.expectedDurationSec,
+        coverImagePath: coverTempPath,
+        metadata: {
+          title: params.title,
+          artist: params.artist,
+          album: albumName,
+          genre: params.genre || '',
+          year: params.year || '',
+        },
+        onProgress: (pct) => {
+          updateJob(params.jobId, {
+            progress: 48 + Math.round(pct * 0.42),
+            message: `Encoding MP3 (${pct}%)...`,
+          });
+        },
+      });
+    } else {
+      // Never disguise WebM/M4A/HTML as .mp3 when ffmpeg is unavailable
+      if (!(await hasMp3MagicBytes(params.inputPath))) {
+        throw new Error('FFmpeg is required on the server to convert this audio stream into a valid MP3 file.');
+      }
+      await fsp.copyFile(params.inputPath, outputPath);
+      await writeId3Tags(outputPath, {
+        title: params.title,
+        artist: params.artist,
+        album: albumName,
+        genre: params.genre,
+        year: params.year,
+        thumbnailUrl: params.thumbnail,
+      });
+    }
+
+    updateJob(params.jobId, {
+      status: 'tagging',
+      progress: 94,
+      message: 'Verifying MP3 file compatibility...',
+    });
+
+    const stat = await fsp.stat(outputPath);
+    if (stat.size < 1024) {
+      await safeUnlink(outputPath);
+      throw new Error('Converted MP3 file is empty or corrupted.');
+    }
+    if (ffmpegAvailable && !(await isValidMp3File(outputPath))) {
+      await safeUnlink(outputPath);
+      throw new Error('Converted file failed MP3 format validation.');
+    }
+  } finally {
+    await safeUnlink(coverTempPath);
   }
-
-  updateJob(params.jobId, {
-    status: 'tagging',
-    progress: 92,
-    message: 'Embedding ID3v2 tags and cover artwork...',
-  });
-
-  await writeId3Tags(outputPath, {
-    title: params.title,
-    artist: params.artist,
-    album: params.album,
-    genre: params.genre,
-    year: params.year,
-    thumbnailUrl: params.thumbnail,
-  });
 
   const stat = await fsp.stat(outputPath);
   const measuredDuration = (await probeDurationSec(outputPath)) || params.expectedDurationSec || 0;
@@ -2085,9 +2664,11 @@ async function finalizeJobToLibrary(params: {
     createdAt: new Date().toISOString(),
   };
 
-  const current = await readLibraryDb();
-  current.unshift(entry);
-  await writeLibraryDb(current);
+  await withLibraryLock(async () => {
+    const current = await readLibraryDb();
+    current.unshift(entry);
+    await writeLibraryDb(current);
+  });
 
   const pub = toPublicTrack(entry);
   updateJob(params.jobId, {
@@ -2140,24 +2721,38 @@ async function runFetchJob(job: ConversionJob, meta: {
     if (job.source === 'audius') {
       if (!AUDIUS_ID_RE.test(job.sourceId)) throw new Error('Invalid Audius track identifier.');
       const streamUrl = `${AUDIUS_API_BASE}/tracks/${encodeURIComponent(job.sourceId)}/stream?app_name=${AUDIUS_APP_NAME}`;
-      await downloadToFileWithProgress(streamUrl, tempInput, undefined, (pct) => {
-        updateJob(job.id, {
-          progress: 10 + Math.round(pct * 0.35),
-          message: `Downloading audio stream (${pct}%)...`,
-        });
-      });
+      await downloadToFileWithProgress(
+        streamUrl,
+        tempInput,
+        undefined,
+        (pct) => {
+          updateJob(job.id, {
+            progress: 10 + Math.round(pct * 0.35),
+            message: `Downloading audio stream (${pct}%)...`,
+          });
+        },
+        undefined,
+        true
+      );
     } else if (job.source === 'archive') {
       const resolved = await resolveArchiveMp3(job.sourceId, meta.archiveFile);
       if (!resolved) {
         throw new Error('Requested MP3 file was not found inside this Internet Archive item.');
       }
       meta.expectedDurationSec = meta.expectedDurationSec || resolved.durationSec;
-      await downloadToFileWithProgress(resolved.url, tempInput, ['.archive.org'], (pct) => {
-        updateJob(job.id, {
-          progress: 10 + Math.round(pct * 0.35),
-          message: `Downloading MP3 from Archive.org (${pct}%)...`,
-        });
-      });
+      await downloadToFileWithProgress(
+        resolved.url,
+        tempInput,
+        ['.archive.org'],
+        (pct) => {
+          updateJob(job.id, {
+            progress: 10 + Math.round(pct * 0.35),
+            message: `Downloading MP3 from Archive.org (${pct}%)...`,
+          });
+        },
+        undefined,
+        true
+      );
     } else if (job.source === 'nozika') {
       const detail = await resolveNozikaDetail(job.sourceId);
       if (!detail || detail.tracks.length === 0) {
@@ -2179,7 +2774,8 @@ async function runFetchJob(job: ConversionJob, meta: {
             message: `Downloading MP3 from Nozika (${pct}%)...`,
           });
         },
-        NOZIKA_HEADERS
+        NOZIKA_HEADERS,
+        true
       );
     } else if (job.source === 'hearthis') {
       const track = await fetchHearthisTrackByPath(job.sourceId);
@@ -2197,7 +2793,8 @@ async function runFetchJob(job: ConversionJob, meta: {
             message: `Downloading audio from Hearthis.at (${pct}%)...`,
           });
         },
-        HEARTHIS_HEADERS
+        HEARTHIS_HEADERS,
+        true
       );
     } else if (job.source === 'ccmixter') {
       const track = await fetchCcmixterTrackById(job.sourceId);
@@ -2215,7 +2812,8 @@ async function runFetchJob(job: ConversionJob, meta: {
             message: `Downloading MP3 from ccMixter (${pct}%)...`,
           });
         },
-        CCMIXTER_HEADERS
+        CCMIXTER_HEADERS,
+        true
       );
     } else if (job.source === 'podcast') {
       const ep = await fetchPodcastEpisodeById(job.sourceId);
@@ -2252,7 +2850,8 @@ async function runFetchJob(job: ConversionJob, meta: {
             message: `Downloading audiobook from LibriVox (${pct}%)...`,
           });
         },
-        LIBRIVOX_HEADERS
+        LIBRIVOX_HEADERS,
+        true
       );
     } else if (job.source === 'youtube') {
       if (!YT_ID_RE.test(job.sourceId)) throw new Error('Invalid YouTube video ID.');
@@ -2302,7 +2901,17 @@ async function runFetchJob(job: ConversionJob, meta: {
             filter: { hasAudio: true, hasVideo: false },
           });
           const out = fs.createWriteStream(tempInput);
-          await pipeline(stream as unknown as NodeJS.ReadableStream, out);
+          const ytdlTimer = setTimeout(() => {
+            if (typeof (stream as { destroy?: (e?: Error) => void }).destroy === 'function') {
+              (stream as { destroy: (e?: Error) => void }).destroy(new Error('ytdl-core download timed out.'));
+            }
+            out.destroy();
+          }, 90000);
+          try {
+            await pipeline(stream as unknown as NodeJS.ReadableStream, out);
+          } finally {
+            clearTimeout(ytdlTimer);
+          }
           const stat = await fsp.stat(tempInput).catch(() => null);
           if (!stat || stat.size === 0) {
             throw new Error('ytdl-core wrote an empty audio stream.');
@@ -2404,7 +3013,9 @@ async function proxyAudioStream(
     headers['Range'] = req.headers.range;
   }
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
 
   try {
     const upstream = await safeFetchWithRedirects(
@@ -2422,8 +3033,11 @@ async function proxyAudioStream(
       res.status(502).json({ error: 'Upstream URL did not return an audio stream.' });
       return;
     }
+    const lowerCt = (contentType || '').toLowerCase();
+    const normalizedCt =
+      !contentType || lowerCt.includes('octet-stream') ? 'audio/mpeg' : contentType;
     res.status(upstream.status);
-    res.setHeader('Content-Type', contentType || 'audio/mpeg');
+    res.setHeader('Content-Type', normalizedCt);
     const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
     res.setHeader('Accept-Ranges', acceptRanges);
     const len = upstream.headers.get('content-length');
@@ -2522,6 +3136,7 @@ async function startServer(): Promise<void> {
     const sourceFilter = typeof req.query.source === 'string' ? req.query.source : 'all';
     const archivePage = Number(req.query.archivePage || 1);
     const archiveRows = Number(req.query.archiveRows || 20);
+    const ytToken = typeof req.query.ytToken === 'string' ? req.query.ytToken.trim() : '';
     if (!q) {
       res.status(400).json({ error: 'Enter a song name, artist, keyword, or YouTube URL.' });
       return;
@@ -2633,7 +3248,7 @@ async function startServer(): Promise<void> {
     const wantLibriVox = sourceFilter === 'all' || sourceFilter === 'librivox';
     const wantYouTube = sourceFilter === 'all' || sourceFilter === 'youtube';
 
-    const [audius, archiveData, nozika, hearthis, ccmixter, podcasts, librivox, youtube] = await Promise.all([
+    const [audius, archiveData, nozika, hearthis, ccmixter, podcasts, librivox, youtubeData] = await Promise.all([
       wantAudius ? searchAudius(q) : Promise.resolve([]),
       wantArchive
         ? searchArchive(q, { page: archivePage, rows: archiveRows, enrich: true })
@@ -2643,16 +3258,32 @@ async function startServer(): Promise<void> {
       wantCcmixter ? searchCcmixter(q, 8) : Promise.resolve([]),
       wantPodcasts ? searchPodcasts(q, 10) : Promise.resolve([]),
       wantLibriVox ? searchLibriVox(q, 6) : Promise.resolve([]),
-      wantYouTube ? searchYouTube(q) : Promise.resolve([]),
+      wantYouTube
+        ? searchYouTube(q, {
+            pages: sourceFilter === 'youtube' && !ytToken ? 2 : 1,
+            continuationToken: ytToken || undefined,
+          })
+        : Promise.resolve({ results: [], hasMore: false, nextToken: undefined }),
     ]);
 
     res.json({
       type: 'text_search',
       query: q,
-      results: [...audius, ...archiveData.results, ...nozika, ...hearthis, ...ccmixter, ...podcasts, ...librivox, ...youtube],
+      results: [
+        ...audius,
+        ...archiveData.results,
+        ...nozika,
+        ...hearthis,
+        ...ccmixter,
+        ...podcasts,
+        ...librivox,
+        ...youtubeData.results,
+      ],
       archiveTotalFound: archiveData.totalFound,
       archivePage: archiveData.page,
       archiveRows: archiveData.rows,
+      youtubeHasMore: youtubeData.hasMore,
+      youtubeNextToken: youtubeData.nextToken,
     });
   });
 
@@ -2798,7 +3429,7 @@ async function startServer(): Promise<void> {
                   ...hearthis.slice(0, 3),
                   ...ccmixter.slice(0, 3),
                   ...podcasts.slice(0, 3),
-                  ...youtube.slice(0, 3),
+                  ...youtube.results.slice(0, 3),
                 ],
               };
             }
@@ -3037,8 +3668,15 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    if (file.size === 0) {
+      await safeUnlink(safeInputPath);
+      res.status(400).json({ error: 'Uploaded file is empty.' });
+      return;
+    }
+
+    const decodedOriginalName = decodeMulterOriginalName(file.originalname || 'Converted Audio');
     const body = (req.body || {}) as Record<string, unknown>;
-    const baseName = path.parse(file.originalname || 'Converted Audio').name.replace(/[_]+/g, ' ').trim();
+    const baseName = path.parse(decodedOriginalName).name.replace(/[_]+/g, ' ').trim();
     const title = sanitizeText(body.title, 180, baseName || 'Converted Audio');
     const artist = sanitizeText(body.artist, 120, 'Unknown Artist');
     const album = sanitizeText(body.album, 120, 'SoundFetch Converted');
@@ -3061,7 +3699,7 @@ async function startServer(): Promise<void> {
       title,
       artist,
       source: 'upload',
-      sourceId: sanitizeText(file.originalname, 120, 'upload'),
+      sourceId: sanitizeText(decodedOriginalName, 120, 'upload'),
       sourceUrl: '',
       thumbnail: '',
       bitrate,
@@ -3141,21 +3779,24 @@ async function startServer(): Promise<void> {
     const source = typeof req.query.source === 'string' ? req.query.source : 'all';
     const sort = typeof req.query.sort === 'string' ? req.query.sort : 'newest';
 
-    const all = await readLibraryDb();
-    const existing: RawLibraryEntry[] = [];
-    for (const entry of all) {
-      const p = safeResolveIn(LIBRARY_DIR, entry.filename);
-      if (!p) continue;
-      try {
-        await fsp.access(p);
-        existing.push(entry);
-      } catch {
-        // File removed externally
+    const existing = await withLibraryLock(async () => {
+      const all = await readLibraryDb();
+      const kept: RawLibraryEntry[] = [];
+      for (const entry of all) {
+        const p = safeResolveIn(LIBRARY_DIR, entry.filename);
+        if (!p) continue;
+        try {
+          await fsp.access(p);
+          kept.push(entry);
+        } catch {
+          // File removed externally
+        }
       }
-    }
-    if (existing.length !== all.length) {
-      await writeLibraryDb(existing);
-    }
+      if (kept.length !== all.length) {
+        await writeLibraryDb(kept);
+      }
+      return kept;
+    });
 
     const totalBytes = existing.reduce((acc, item) => acc + (item.sizeBytes || 0), 0);
 
@@ -3204,49 +3845,67 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid track ID.' });
       return;
     }
-    const entries = await readLibraryDb();
-    const idx = entries.findIndex((t) => t.id === id);
-    if (idx === -1) {
-      res.status(404).json({ error: 'Track not found.' });
-      return;
-    }
     const body = (req.body || {}) as Record<string, unknown>;
-    const current = entries[idx];
-    const updated: RawLibraryEntry = {
-      ...current,
-      title: sanitizeText(body.title, 180, current.title),
-      artist: sanitizeText(body.artist, 120, current.artist),
-      album: sanitizeText(body.album, 120, current.album),
-      genre: sanitizeText(body.genre, 60, current.genre),
-      year: sanitizeText(body.year, 10, current.year),
-    };
+    const result = await withLibraryLock(async (): Promise<{ status: number; payload: unknown }> => {
+      const entries = await readLibraryDb();
+      const idx = entries.findIndex((t) => t.id === id);
+      if (idx === -1) {
+        return { status: 404, payload: { error: 'Track not found.' } };
+      }
+      const current = entries[idx];
+      const updated: RawLibraryEntry = {
+        ...current,
+        title: body.title !== undefined ? sanitizeText(body.title, 180, current.title) : current.title,
+        artist: body.artist !== undefined ? sanitizeText(body.artist, 120, 'Unknown Artist') : current.artist,
+        album: body.album !== undefined ? sanitizeText(body.album, 120, '') : current.album,
+        genre: body.genre !== undefined ? sanitizeText(body.genre, 60, '') : current.genre,
+        year: body.year !== undefined ? sanitizeText(body.year, 10, '') : current.year,
+      };
 
-    const mp3Path = safeResolveIn(LIBRARY_DIR, current.filename);
-    if (!mp3Path) {
-      res.status(400).json({ error: 'Invalid library file path.' });
-      return;
-    }
-    try {
-      NodeID3.update(
-        {
-          title: updated.title,
-          artist: updated.artist,
-          album: updated.album,
-          genre: updated.genre,
-          year: updated.year,
-        },
-        mp3Path
-      );
-      const stat = await fsp.stat(mp3Path);
-      updated.sizeBytes = stat.size;
-    } catch {
-      res.status(500).json({ error: 'Failed to update ID3 tags inside the MP3 file.' });
-      return;
-    }
+      const mp3Path = safeResolveIn(LIBRARY_DIR, current.filename);
+      if (!mp3Path) {
+        return { status: 400, payload: { error: 'Invalid library file path.' } };
+      }
+      try {
+        await fsp.access(mp3Path);
+      } catch {
+        return { status: 404, payload: { error: 'MP3 file not found on disk.' } };
+      }
+      try {
+        if (ffmpegAvailable) {
+          await remuxId3TagsWithFfmpeg(mp3Path, {
+            title: updated.title,
+            artist: updated.artist,
+            album: updated.album,
+            genre: updated.genre,
+            year: updated.year,
+          });
+        } else {
+          if (!(await hasMp3MagicBytes(mp3Path))) {
+            return { status: 500, payload: { error: 'File is not a valid MP3 stream.' } };
+          }
+          NodeID3.update(
+            {
+              title: updated.title,
+              artist: updated.artist,
+              album: updated.album,
+              genre: updated.genre,
+              year: updated.year,
+            },
+            mp3Path
+          );
+        }
+        const stat = await fsp.stat(mp3Path);
+        updated.sizeBytes = stat.size;
+      } catch {
+        return { status: 500, payload: { error: 'Failed to update ID3 tags inside the MP3 file.' } };
+      }
 
-    entries[idx] = updated;
-    await writeLibraryDb(entries);
-    res.json(toPublicTrack(updated));
+      entries[idx] = updated;
+      await writeLibraryDb(entries);
+      return { status: 200, payload: toPublicTrack(updated) };
+    });
+    res.status(result.status).json(result.payload);
   });
 
   app.delete('/api/library/:id', async (req, res) => {
@@ -3255,16 +3914,20 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid track ID.' });
       return;
     }
-    const entries = await readLibraryDb();
-    const idx = entries.findIndex((t) => t.id === id);
-    if (idx === -1) {
+    const found = await withLibraryLock(async () => {
+      const entries = await readLibraryDb();
+      const idx = entries.findIndex((t) => t.id === id);
+      if (idx === -1) return false;
+      const [removed] = entries.splice(idx, 1);
+      const mp3Path = safeResolveIn(LIBRARY_DIR, removed.filename);
+      if (mp3Path) await safeUnlink(mp3Path);
+      await writeLibraryDb(entries);
+      return true;
+    });
+    if (!found) {
       res.status(404).json({ error: 'Track not found.' });
       return;
     }
-    const [removed] = entries.splice(idx, 1);
-    const mp3Path = safeResolveIn(LIBRARY_DIR, removed.filename);
-    if (mp3Path) await safeUnlink(mp3Path);
-    await writeLibraryDb(entries);
     res.json({ ok: true });
   });
 
@@ -3288,18 +3951,46 @@ async function startServer(): Promise<void> {
     try {
       const stat = await fsp.stat(mp3Path);
       const total = stat.size;
+      if (total <= 0) {
+        res.status(404).json({ error: 'MP3 file is empty.' });
+        return;
+      }
       const rangeHeader = req.headers.range;
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      const pipeFile = (readStream: fs.ReadStream) => {
+        res.on('close', () => {
+          readStream.destroy();
+        });
+        readStream.on('error', () => {
+          if (!res.headersSent) res.status(500).end();
+          else res.destroy();
+        });
+        readStream.pipe(res);
+      };
 
       if (rangeHeader) {
         const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-        if (!match) {
+        if (!match || (!match[1] && !match[2])) {
           res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
           return;
         }
-        const start = match[1] ? Number(match[1]) : 0;
-        const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+        let start = 0;
+        let end = total - 1;
+        if (!match[1] && match[2]) {
+          // Suffix-byte-range-spec: bytes=-N
+          const suffixLen = Number(match[2]);
+          if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+            res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+            return;
+          }
+          start = Math.max(0, total - suffixLen);
+        } else {
+          start = match[1] ? Number(match[1]) : 0;
+          end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+        }
         if (start >= total || end >= total || start > end) {
           res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
           return;
@@ -3307,11 +3998,11 @@ async function startServer(): Promise<void> {
         res.status(206);
         res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
         res.setHeader('Content-Length', String(end - start + 1));
-        fs.createReadStream(mp3Path, { start, end }).pipe(res);
+        pipeFile(fs.createReadStream(mp3Path, { start, end }));
       } else {
         res.status(200);
         res.setHeader('Content-Length', String(total));
-        fs.createReadStream(mp3Path).pipe(res);
+        pipeFile(fs.createReadStream(mp3Path));
       }
     } catch {
       res.status(404).json({ error: 'MP3 file not found on disk.' });
@@ -3335,8 +4026,29 @@ async function startServer(): Promise<void> {
       res.status(400).json({ error: 'Invalid file path.' });
       return;
     }
+    try {
+      await fsp.access(mp3Path);
+    } catch {
+      res.status(404).json({ error: 'MP3 file not found on disk.' });
+      return;
+    }
     const dlName = sanitizeDownloadFilename(entry.artist, entry.title);
-    res.download(mp3Path, dlName);
+    res.download(
+      mp3Path,
+      dlName,
+      {
+        headers: {
+          'Content-Type': 'audio/mpeg',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-cache',
+        },
+      },
+      (err) => {
+        if (err && !res.headersSent) {
+          res.status(404).json({ error: 'MP3 file unavailable for download.' });
+        }
+      }
+    );
   });
 
   // Error handler for API routes

@@ -27,6 +27,8 @@ export interface SearchResult {
   nozikaIndex?: number;
   previewUrl?: string;
   directMp3Available: boolean;
+  isLive?: boolean;
+  viewsText?: string;
 }
 
 export interface NozikaTrackItem {
@@ -93,6 +95,7 @@ export interface YouTubeInfo {
   directExtractionNote: string;
   youtubeCookieConfigured: boolean;
   ytDlpAvailable?: boolean;
+  isLive?: boolean;
 }
 
 export interface BatchSearchItem {

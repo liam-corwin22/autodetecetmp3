@@ -81,7 +81,8 @@ export function AudioPlayerDock({
       if (audioCtxRef.current?.state === 'suspended') {
         void audioCtxRef.current.resume().catch(() => undefined);
       }
-      void audio.play().catch(() => {
+      void audio.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setLoadError('Playback paused — press Play to start audio.');
         setBuffering(false);
       });
@@ -97,7 +98,8 @@ export function AudioPlayerDock({
       if (audioCtxRef.current?.state === 'suspended') {
         void audioCtxRef.current.resume().catch(() => undefined);
       }
-      void audio.play().catch(() => {
+      void audio.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setLoadError('Press Play again to resume audio.');
       });
     } else {

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Search,
   Link2,
@@ -17,6 +17,7 @@ import {
   ChevronDown,
   ChevronUp,
   Disc3,
+  X,
 } from 'lucide-react';
 import type {
   ArchiveItemDetail,
@@ -69,6 +70,9 @@ interface FetchSearchViewProps {
   archiveTotalFound: number;
   archiveLoadingMore: boolean;
   onLoadMoreArchive: () => Promise<void>;
+  youtubeHasMore: boolean;
+  youtubeLoadingMore: boolean;
+  onLoadMoreYouTube: () => Promise<void>;
   onPreviewArchiveTrack: (detail: ArchiveItemDetail, track: ArchiveTrackItem) => void;
   onFetchArchiveTrack: (detail: ArchiveItemDetail, track: ArchiveTrackItem) => void;
   onFetchAllArchiveTracks: (detail: ArchiveItemDetail) => void;
@@ -153,6 +157,9 @@ export function FetchSearchView({
   archiveTotalFound,
   archiveLoadingMore,
   onLoadMoreArchive,
+  youtubeHasMore,
+  youtubeLoadingMore,
+  onLoadMoreYouTube,
   onPreviewArchiveTrack,
   onFetchArchiveTrack,
   onFetchAllArchiveTracks,
@@ -161,6 +168,9 @@ export function FetchSearchView({
   onFetchAllNozikaTracks,
 }: FetchSearchViewProps) {
   const [showEmbed, setShowEmbed] = useState(false);
+  const [watchVideo, setWatchVideo] = useState<SearchResult | null>(null);
+  const [ytSort, setYtSort] = useState<'relevance' | 'views' | 'shortest' | 'longest'>('relevance');
+  const [ytHideLive, setYtHideLive] = useState(false);
   const [expandedBatchIdx, setExpandedBatchIdx] = useState<Set<number>>(new Set());
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Set<string>>(new Set());
   const [archiveDetails, setArchiveDetails] = useState<Record<string, ArchiveItemDetail>>({});
@@ -170,6 +180,15 @@ export function FetchSearchView({
   const [nozikaDetails, setNozikaDetails] = useState<Record<string, NozikaAlbumDetail>>({});
   const [nozikaDetailLoading, setNozikaDetailLoading] = useState<Set<string>>(new Set());
   const [nozikaDetailErrors, setNozikaDetailErrors] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!watchVideo) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setWatchVideo(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [watchVideo]);
 
   const looksLikeUrl = isYouTubeLikeUrl(query) || isNozikaLikeUrl(query) || isHearthisLikeUrl(query);
   const parsedBatchLines = parseBatchLines(batchText);
@@ -513,8 +532,181 @@ export function FetchSearchView({
     );
   };
 
+  const renderYouTubeCard = (item: SearchResult) => {
+    const activeJob = getJobStateForSource(item.source, item.sourceId);
+    const savedInLib = librarySourceIds.has(`${item.source}:${item.sourceId}`);
+    const viewsLabel =
+      item.viewsText ||
+      (item.plays !== undefined && item.plays > 0
+        ? `${formatCount(item.plays)} ${item.isLive ? 'watching' : 'views'}`
+        : '');
+
+    return (
+      <article
+        key={item.id}
+        className="group flex flex-col rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.08] overflow-hidden transition-colors hover:border-slate-300 dark:hover:border-white/[0.16]"
+      >
+        {/* Widescreen 16:9 thumbnail */}
+        <button
+          type="button"
+          onClick={() => setWatchVideo(item)}
+          aria-label={`Watch ${item.title}`}
+          className="relative aspect-video w-full overflow-hidden bg-slate-900 text-left cursor-pointer"
+        >
+          <Artwork
+            src={item.thumbnail}
+            alt={item.title}
+            seed={item.id}
+            className="w-full h-full transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+          />
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/10 to-transparent opacity-80 group-hover:opacity-100 transition-opacity"
+          />
+          <span className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
+            <span className="w-14 h-14 rounded-full bg-black/75 border border-white/25 text-white flex items-center justify-center">
+              <Play className="w-6 h-6 fill-current ml-0.5" />
+            </span>
+          </span>
+          {(item.isLive || item.durationText) && (
+            <span
+              className={`absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded text-xs font-mono-tabular font-semibold tracking-tight ${
+                item.isLive ? 'bg-red-600 text-white' : 'bg-black/80 text-white'
+              }`}
+            >
+              {item.isLive ? 'LIVE' : item.durationText}
+            </span>
+          )}
+        </button>
+
+        {/* Clean metadata & actions */}
+        <div className="flex-1 flex flex-col p-4 gap-3">
+          <div className="space-y-1.5 min-w-0">
+            <h3
+              dir="auto"
+              title={item.title}
+              className="text-[15px] font-semibold text-slate-900 dark:text-[#F1F3F6] leading-snug line-clamp-2 min-h-[2.6em]"
+            >
+              {item.title}
+            </h3>
+            <div className="text-xs text-slate-500 dark:text-[#98A2B3] flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+              <span dir="auto" className="font-medium text-slate-700 dark:text-[#C4CBD6] truncate max-w-[180px]">
+                {item.artist}
+              </span>
+              {viewsLabel && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono-tabular whitespace-nowrap">{viewsLabel}</span>
+                </>
+              )}
+              {item.ago && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="whitespace-nowrap">{item.ago}</span>
+                </>
+              )}
+            </div>
+            {item.description && (
+              <p
+                dir="auto"
+                className="text-xs text-slate-500 dark:text-[#6B7485] leading-relaxed line-clamp-2 pt-0.5"
+              >
+                {item.description}
+              </p>
+            )}
+          </div>
+
+          <div className="mt-auto pt-3 border-t border-slate-100 dark:border-white/[0.06] flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {item.isLive ? (
+                <span className="inline-flex items-center h-9 px-3 rounded-lg bg-slate-100 dark:bg-white/[0.06] text-xs font-medium text-slate-500 dark:text-[#98A2B3] whitespace-nowrap">
+                  Live stream
+                </span>
+              ) : activeJob ? (
+                <span className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-500/10 dark:text-amber-300 text-xs font-mono-tabular whitespace-nowrap">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>{activeJob.progress}%</span>
+                </span>
+              ) : savedInLib ? (
+                <button
+                  type="button"
+                  onClick={() => void onQuickFetch(item)}
+                  title="Already in library — click to fetch another copy"
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-500/10 dark:hover:bg-emerald-500/20 dark:text-emerald-300 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Saved</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void onQuickFetch(item)}
+                  className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Fetch MP3</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setWatchVideo(item)}
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-white/[0.06] dark:hover:bg-white/[0.12] dark:text-[#E2E8F0] text-xs font-medium transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Tv className="w-3.5 h-3.5" />
+                <span>Watch</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {!item.isLive && (
+                <button
+                  type="button"
+                  onClick={() => onOpenOptions(item)}
+                  title="Custom bitrate, trim, and ID3 tags"
+                  aria-label={`Options for ${item.title}`}
+                  className="h-9 w-9 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-[#98A2B3] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-4 h-4" />
+                </button>
+              )}
+              <a
+                href={item.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open on YouTube"
+                aria-label={`Open ${item.title} on YouTube`}
+                className="h-9 w-9 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 dark:text-[#6B7485] dark:hover:text-white dark:hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors"
+              >
+                <ExternalLink className="w-4 h-4" />
+              </a>
+            </div>
+          </div>
+        </div>
+      </article>
+    );
+  };
+
   const visibleResults =
     sourceFilter === 'all' ? results : results.filter((r) => r.source === sourceFilter);
+
+  const nonYoutubeResults = useMemo(
+    () => results.filter((r) => r.source !== 'youtube'),
+    [results]
+  );
+
+  const youtubeResultsRaw = useMemo(
+    () => results.filter((r) => r.source === 'youtube'),
+    [results]
+  );
+
+  const sortedYoutubeResults = useMemo(() => {
+    const base = ytHideLive ? youtubeResultsRaw.filter((v) => !v.isLive) : youtubeResultsRaw;
+    if (ytSort === 'views') return [...base].sort((a, b) => (b.plays || 0) - (a.plays || 0));
+    if (ytSort === 'shortest') return [...base].sort((a, b) => (a.durationSec || 999999) - (b.durationSec || 999999));
+    if (ytSort === 'longest') return [...base].sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
+    return base;
+  }, [youtubeResultsRaw, ytHideLive, ytSort]);
 
   const audiusCount = results.filter((r) => r.source === 'audius').length;
   const hearthisCount = results.filter((r) => r.source === 'hearthis').length;
@@ -523,14 +715,15 @@ export function FetchSearchView({
   const librivoxCount = results.filter((r) => r.source === 'librivox').length;
   const archiveCount = results.filter((r) => r.source === 'archive').length;
   const nozikaCount = results.filter((r) => r.source === 'nozika').length;
-  const youtubeCount = results.filter((r) => r.source === 'youtube').length;
+  const youtubeCount = youtubeResultsRaw.length;
+  const youtubeLiveCount = youtubeResultsRaw.filter((v) => v.isLive).length;
 
   const batchDirectMatchCount = batchItems.filter((item) =>
     item.results.some((r) => r.directMp3Available)
   ).length;
 
   return (
-    <div className="max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-8">
+    <div className="max-w-[1380px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-8">
       {/* Hero command deck with studio backdrop */}
       <section className="relative rounded-2xl overflow-hidden border border-slate-200/80 dark:border-white/[0.08] bg-[#13171F] shadow-sm dark:shadow-none">
         <img
@@ -1028,18 +1221,130 @@ export function FetchSearchView({
             </div>
 
             {loading ? (
-              <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07]">
-                {[0, 1, 2, 3, 4].map((idx) => (
-                  <div key={idx} className="flex items-center gap-4 px-4 py-3.5 animate-pulse">
-                    <div className="w-12 h-12 rounded-md bg-slate-200 dark:bg-white/[0.06] shrink-0" />
-                    <div className="flex-1 space-y-2">
-                      <div className="h-4 w-2/5 rounded bg-slate-200 dark:bg-white/[0.06]" />
-                      <div className="h-3 w-1/4 rounded bg-slate-100 dark:bg-white/[0.05]" />
+              sourceFilter === 'youtube' ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+                  {[0, 1, 2, 3, 4, 5].map((idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden animate-pulse"
+                    >
+                      <div className="aspect-video w-full bg-slate-200 dark:bg-white/[0.06]" />
+                      <div className="p-4 space-y-3">
+                        <div className="h-4 w-4/5 rounded bg-slate-200 dark:bg-white/[0.06]" />
+                        <div className="h-3 w-1/2 rounded bg-slate-100 dark:bg-white/[0.05]" />
+                        <div className="pt-3 border-t border-slate-100 dark:border-white/[0.05] flex gap-2">
+                          <div className="h-9 w-28 rounded-lg bg-slate-200 dark:bg-white/[0.06]" />
+                          <div className="h-9 w-20 rounded-lg bg-slate-100 dark:bg-white/[0.05]" />
+                        </div>
+                      </div>
                     </div>
-                    <div className="h-8 w-24 rounded-md bg-slate-200 dark:bg-white/[0.06] shrink-0" />
+                  ))}
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07]">
+                  {[0, 1, 2, 3, 4].map((idx) => (
+                    <div key={idx} className="flex items-center gap-4 px-4 py-3.5 animate-pulse">
+                      <div className="w-12 h-12 rounded-md bg-slate-200 dark:bg-white/[0.06] shrink-0" />
+                      <div className="flex-1 space-y-2">
+                        <div className="h-4 w-2/5 rounded bg-slate-200 dark:bg-white/[0.06]" />
+                        <div className="h-3 w-1/4 rounded bg-slate-100 dark:bg-white/[0.05]" />
+                      </div>
+                      <div className="h-8 w-24 rounded-md bg-slate-200 dark:bg-white/[0.06] shrink-0" />
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : sourceFilter === 'youtube' ? (
+              youtubeCount === 0 ? (
+                <div className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] px-6 py-14 text-center space-y-3">
+                  <div className="font-display text-base font-medium text-slate-900 dark:text-[#F1F3F6]">
+                    No YouTube videos loaded for this search
                   </div>
-                ))}
-              </div>
+                  <p className="text-sm text-slate-600 dark:text-[#98A2B3] max-w-md mx-auto">
+                    Run a search with the YouTube filter active to load a full widescreen grid of up to 40 videos with one-click MP3 fetching.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void onSearch(query.trim() || 'Lofi Beats', 'youtube')}
+                    className="inline-flex items-center h-10 px-5 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] text-sm font-semibold dark:text-[#0C0F14] cursor-pointer"
+                  >
+                    Search YouTube Videos
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  {/* YouTube sort & live filter controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs text-slate-600 dark:text-[#98A2B3] font-mono-tabular">
+                      Showing {sortedYoutubeResults.length} YouTube {sortedYoutubeResults.length === 1 ? 'video' : 'videos'}
+                      {youtubeHasMore ? ' · more available' : ''}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {youtubeLiveCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setYtHideLive((prev) => !prev)}
+                          className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap cursor-pointer ${
+                            ytHideLive
+                              ? 'bg-[#C2410C] text-white border-[#C2410C] dark:bg-[#F97316] dark:text-[#0C0F14] dark:border-[#F97316]'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 dark:bg-[#13171F] dark:text-[#C4CBD6] dark:border-white/[0.1] dark:hover:bg-white/[0.06]'
+                          }`}
+                        >
+                          {ytHideLive ? `Hiding Live (${youtubeLiveCount})` : `Hide Live (${youtubeLiveCount})`}
+                        </button>
+                      )}
+                      <div className="flex items-center gap-0.5 p-1 rounded-lg bg-[#F1F3F6] dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07]">
+                        {(
+                          [
+                            { id: 'relevance', label: 'Relevance' },
+                            { id: 'views', label: 'Most Viewed' },
+                            { id: 'shortest', label: 'Shortest' },
+                            { id: 'longest', label: 'Longest' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setYtSort(opt.id)}
+                            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                              ytSort === opt.id
+                                ? 'bg-white text-slate-900 shadow-xs dark:bg-white/[0.12] dark:text-white dark:shadow-none'
+                                : 'text-slate-600 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Huge 16:9 widescreen video grid */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+                    {sortedYoutubeResults.map((item) => renderYouTubeCard(item))}
+                  </div>
+
+                  {youtubeHasMore && (
+                    <div className="flex items-center justify-center pt-2">
+                      <button
+                        type="button"
+                        disabled={youtubeLoadingMore}
+                        onClick={() => void onLoadMoreYouTube()}
+                        className="inline-flex items-center gap-2 h-11 px-6 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-slate-900 dark:bg-[#13171F] dark:hover:bg-white/[0.06] dark:border-white/[0.12] dark:text-[#F1F3F6] text-sm font-semibold transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      >
+                        {youtubeLoadingMore ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin text-[#C2410C] dark:text-[#F97316]" />
+                            <span>Loading more YouTube videos...</span>
+                          </>
+                        ) : (
+                          <span>Load More YouTube Videos ({youtubeCount} loaded)</span>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
             ) : visibleResults.length === 0 ? (
               <div className="rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] px-6 py-12 text-center space-y-3">
                 <div className="font-display text-base font-medium text-slate-900 dark:text-[#F1F3F6]">
@@ -1072,10 +1377,13 @@ export function FetchSearchView({
                 )}
               </div>
             ) : (
-              <div className="space-y-4">
-                <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden">
-                  {visibleResults.map((item) => renderResultRow(item, false))}
-                </div>
+              <div className="space-y-8">
+                {/* Direct MP3 audio list (all non-YouTube providers) */}
+                {(sourceFilter === 'all' ? nonYoutubeResults : visibleResults).length > 0 && (
+                  <div className="divide-y divide-slate-100 dark:divide-white/[0.06] rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07] overflow-hidden">
+                    {(sourceFilter === 'all' ? nonYoutubeResults : visibleResults).map((item) => renderResultRow(item, false))}
+                  </div>
+                )}
 
                 {(sourceFilter === 'all' || sourceFilter === 'archive') &&
                   archiveCount < archiveTotalFound &&
@@ -1100,10 +1408,159 @@ export function FetchSearchView({
                       </button>
                     </div>
                   )}
+
+                {/* Dedicated spacious YouTube widescreen section inside All Sources */}
+                {sourceFilter === 'all' && youtubeCount > 0 && !youtubeInfo && (
+                  <div className="space-y-4 pt-2">
+                    <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-white/[0.07] pb-3">
+                      <div>
+                        <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-[#F1F3F6]">
+                          YouTube Videos
+                        </h3>
+                        <div className="text-xs text-slate-500 dark:text-[#98A2B3] font-mono-tabular mt-0.5">
+                          {youtubeCount} widescreen videos loaded{youtubeHasMore ? ' · more available' : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onSourceFilterChange('youtube')}
+                        className="h-9 px-4 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 dark:bg-white/[0.07] dark:hover:bg-white/[0.14] dark:text-[#F1F3F6] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        Expand YouTube View ({youtubeCount})
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+                      {youtubeResultsRaw.slice(0, 12).map((item) => renderYouTubeCard(item))}
+                    </div>
+
+                    {(youtubeCount > 12 || youtubeHasMore) && (
+                      <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                        {youtubeCount > 12 && (
+                          <button
+                            type="button"
+                            onClick={() => onSourceFilterChange('youtube')}
+                            className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-900 dark:bg-[#13171F] dark:hover:bg-white/[0.06] dark:border-white/[0.1] dark:text-[#F1F3F6] text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <span>Show All {youtubeCount} YouTube Videos</span>
+                          </button>
+                        )}
+                        {youtubeHasMore && (
+                          <button
+                            type="button"
+                            disabled={youtubeLoadingMore}
+                            onClick={() => {
+                              onSourceFilterChange('youtube');
+                              void onLoadMoreYouTube();
+                            }}
+                            className="inline-flex items-center gap-2 h-10 px-5 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14] text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                          >
+                            {youtubeLoadingMore ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Loading more...</span>
+                              </>
+                            ) : (
+                              <span>Load More YouTube Videos</span>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </section>
         </>
+      )}
+
+      {/* Clean in-app YouTube video preview modal */}
+      {watchVideo && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setWatchVideo(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={watchVideo.title}
+            className="w-full max-w-4xl rounded-2xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.1] overflow-hidden shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-slate-200 dark:border-white/[0.08]">
+              <div className="min-w-0">
+                <h3 dir="auto" className="text-sm sm:text-base font-semibold text-slate-900 dark:text-[#F1F3F6] truncate">
+                  {watchVideo.title}
+                </h3>
+                <div className="text-xs text-slate-500 dark:text-[#98A2B3] truncate mt-0.5">
+                  {watchVideo.artist}
+                  {watchVideo.viewsText ? ` · ${watchVideo.viewsText}` : ''}
+                  {watchVideo.ago ? ` · ${watchVideo.ago}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWatchVideo(null)}
+                aria-label="Close video preview"
+                className="h-9 w-9 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 dark:text-[#98A2B3] dark:hover:text-white dark:hover:bg-white/[0.08] inline-flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="aspect-video w-full bg-black">
+              <iframe
+                src={`https://www.youtube-nocookie.com/embed/${watchVideo.sourceId}?autoplay=1`}
+                title={watchVideo.title}
+                className="w-full h-full border-0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-slate-200 dark:border-white/[0.08]">
+              <div className="flex items-center gap-2">
+                {!watchVideo.isLive && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onQuickFetch(watchVideo);
+                        setWatchVideo(null);
+                      }}
+                      className="inline-flex items-center gap-2 h-9 px-4 rounded-lg bg-[#C2410C] hover:bg-[#9A3412] text-white dark:bg-[#F97316] dark:hover:bg-[#FB923C] dark:text-[#0C0F14] text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Fetch MP3</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenOptions(watchVideo);
+                        setWatchVideo(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-900 dark:bg-white/[0.07] dark:hover:bg-white/[0.14] dark:text-[#F1F3F6] text-xs font-medium transition-colors cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" />
+                      <span>Options</span>
+                    </button>
+                  </>
+                )}
+              </div>
+              <a
+                href={watchVideo.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-[#98A2B3] dark:hover:text-white transition-colors"
+              >
+                <span>Open on YouTube</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

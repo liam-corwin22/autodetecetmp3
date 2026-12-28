@@ -61,6 +61,9 @@ export default function App() {
   const [archiveTotalFound, setArchiveTotalFound] = useState(0);
   const [archivePage, setArchivePage] = useState(1);
   const [archiveLoadingMore, setArchiveLoadingMore] = useState(false);
+  const [youtubeHasMore, setYoutubeHasMore] = useState(false);
+  const [youtubeNextToken, setYoutubeNextToken] = useState<string | null>(null);
+  const [youtubeLoadingMore, setYoutubeLoadingMore] = useState(false);
   const [youtubeInfo, setYoutubeInfo] = useState<YouTubeInfo | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -135,12 +138,16 @@ export default function App() {
     const seq = ++searchSeqRef.current;
     setSearchLoading(true);
     setArchiveLoadingMore(false);
+    setYoutubeLoadingMore(false);
     setSearchError(null);
     setYoutubeInfo(null);
     setArchivePage(1);
     setArchiveTotalFound(0);
+    setYoutubeHasMore(false);
+    setYoutubeNextToken(null);
     try {
-      const params = new URLSearchParams({ q: trimmed, source: 'all', archivePage: '1', archiveRows: '20' });
+      const apiSource = filter === 'youtube' ? 'youtube' : 'all';
+      const params = new URLSearchParams({ q: trimmed, source: apiSource, archivePage: '1', archiveRows: '20' });
       const res = await fetch(`/api/search?${params.toString()}`);
       const data = (await res.json()) as {
         error?: string;
@@ -149,6 +156,8 @@ export default function App() {
         results?: SearchResult[];
         archiveTotalFound?: number;
         archivePage?: number;
+        youtubeHasMore?: boolean;
+        youtubeNextToken?: string;
       };
       if (seq !== searchSeqRef.current) return;
       if (!res.ok) {
@@ -157,6 +166,8 @@ export default function App() {
       setResults(data.results || []);
       setArchiveTotalFound(Number(data.archiveTotalFound || 0));
       setArchivePage(Number(data.archivePage || 1));
+      setYoutubeHasMore(Boolean(data.youtubeHasMore));
+      setYoutubeNextToken(data.youtubeNextToken || null);
       if (data.type === 'youtube_url' && data.youtubeInfo) {
         setYoutubeInfo(data.youtubeInfo);
         setSourceFilter('all');
@@ -210,6 +221,39 @@ export default function App() {
       }
     }
   }, [archiveLoadingMore, archivePage, searchQuery]);
+
+  const loadMoreYouTube = useCallback(async () => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed || youtubeLoadingMore || !youtubeNextToken) return;
+    const seq = searchSeqRef.current;
+    setYoutubeLoadingMore(true);
+    try {
+      const params = new URLSearchParams({
+        q: trimmed,
+        source: 'youtube',
+        ytToken: youtubeNextToken,
+      });
+      const res = await fetch(`/api/search?${params.toString()}`);
+      const data = (await res.json()) as {
+        results?: SearchResult[];
+        youtubeHasMore?: boolean;
+        youtubeNextToken?: string;
+      };
+      if (seq !== searchSeqRef.current || !res.ok) return;
+      const incoming = data.results || [];
+      setResults((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const unique = incoming.filter((r) => !existingIds.has(r.id));
+        return [...prev, ...unique];
+      });
+      setYoutubeHasMore(Boolean(data.youtubeHasMore));
+      setYoutubeNextToken(data.youtubeNextToken || null);
+    } finally {
+      if (seq === searchSeqRef.current) {
+        setYoutubeLoadingMore(false);
+      }
+    }
+  }, [searchQuery, youtubeLoadingMore, youtubeNextToken]);
 
   const runBatchSearch = useCallback(async (lines: string[]) => {
     if (lines.length === 0) return;
@@ -863,6 +907,9 @@ export default function App() {
               archiveTotalFound={archiveTotalFound}
               archiveLoadingMore={archiveLoadingMore}
               onLoadMoreArchive={loadMoreArchive}
+              youtubeHasMore={youtubeHasMore}
+              youtubeLoadingMore={youtubeLoadingMore}
+              onLoadMoreYouTube={loadMoreYouTube}
               onPreviewArchiveTrack={handlePreviewArchiveTrack}
               onFetchArchiveTrack={handleFetchArchiveTrack}
               onFetchAllArchiveTracks={handleFetchAllArchiveTracks}
