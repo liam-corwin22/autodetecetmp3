@@ -1,6 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Download, Loader2, X } from 'lucide-react';
-import type { PlayerTrack } from '../types';
+import {
+  Play,
+  Pause,
+  SkipBack,
+  SkipForward,
+  Volume2,
+  VolumeX,
+  Download,
+  Loader2,
+  X,
+  Heart,
+  Shuffle,
+  Repeat,
+  Repeat1,
+} from 'lucide-react';
+import type { PlayerTrack, RepeatMode } from '../types';
 import { formatTime, sourceLabel } from '../lib/format';
 import { Artwork } from './Artwork';
 
@@ -14,6 +28,12 @@ interface AudioPlayerDockProps {
   onFetchPreview?: (track: PlayerTrack) => void;
   canPrev?: boolean;
   canNext?: boolean;
+  shuffleEnabled?: boolean;
+  onToggleShuffle?: () => void;
+  repeatMode?: RepeatMode;
+  onCycleRepeat?: () => void;
+  isLiked?: boolean;
+  onToggleLike?: (track: PlayerTrack) => void;
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2];
@@ -28,6 +48,12 @@ export function AudioPlayerDock({
   onFetchPreview,
   canPrev = false,
   canNext = false,
+  shuffleEnabled = false,
+  onToggleShuffle,
+  repeatMode = 'off',
+  onCycleRepeat,
+  isLiked = false,
+  onToggleLike,
 }: AudioPlayerDockProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -196,6 +222,13 @@ export function AudioPlayerDock({
         }}
         onWaiting={() => setBuffering(true)}
         onEnded={() => {
+          const audio = audioRef.current;
+          if (repeatMode === 'one' && audio) {
+            audio.currentTime = 0;
+            setCurrentTime(0);
+            void audio.play().catch(() => undefined);
+            return;
+          }
           if (onNext && canNext) onNext();
           else onTogglePlay();
         }}
@@ -223,11 +256,42 @@ export function AudioPlayerDock({
               )}
             </div>
           </div>
+          {track.isLibraryTrack && onToggleLike && (
+            <button
+              type="button"
+              onClick={() => onToggleLike(track)}
+              aria-label={isLiked ? `Remove ${track.title} from Liked Songs` : `Add ${track.title} to Liked Songs`}
+              title={isLiked ? 'Remove from Liked Songs' : 'Save to Liked Songs'}
+              className={`p-1.5 rounded-full transition-colors shrink-0 cursor-pointer ${
+                isLiked
+                  ? 'text-[#C2410C] dark:text-[#FB923C] hover:bg-orange-50 dark:hover:bg-[#F97316]/10'
+                  : 'text-slate-400 hover:text-slate-900 dark:text-[#6B7485] dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/[0.06]'
+              }`}
+            >
+              <Heart className={`w-4 h-4 ${isLiked ? 'fill-current' : ''}`} />
+            </button>
+          )}
         </div>
 
         {/* Center transport & scrub */}
         <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-          <div className="flex items-center justify-center gap-2 sm:gap-3">
+          <div className="flex items-center justify-center gap-1.5 sm:gap-2.5">
+            {onToggleShuffle && (
+              <button
+                type="button"
+                onClick={onToggleShuffle}
+                aria-label={shuffleEnabled ? 'Disable shuffle' : 'Enable shuffle'}
+                aria-pressed={shuffleEnabled}
+                title={shuffleEnabled ? 'Shuffle on' : 'Shuffle off'}
+                className={`hidden sm:inline-flex p-1.5 rounded-full transition-colors cursor-pointer ${
+                  shuffleEnabled
+                    ? 'text-[#C2410C] dark:text-[#FB923C] bg-orange-50 dark:bg-[#F97316]/12'
+                    : 'text-slate-400 hover:text-slate-900 dark:text-[#6B7485] dark:hover:text-white'
+                }`}
+              >
+                <Shuffle className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onPrev}
@@ -260,6 +324,37 @@ export function AudioPlayerDock({
             >
               <SkipForward className="w-4 h-4" />
             </button>
+            {onCycleRepeat && (
+              <button
+                type="button"
+                onClick={onCycleRepeat}
+                aria-label={
+                  repeatMode === 'off'
+                    ? 'Enable repeat all'
+                    : repeatMode === 'all'
+                      ? 'Enable repeat one'
+                      : 'Disable repeat'
+                }
+                title={
+                  repeatMode === 'off'
+                    ? 'Repeat off'
+                    : repeatMode === 'all'
+                      ? 'Repeat all'
+                      : 'Repeat one'
+                }
+                className={`hidden sm:inline-flex p-1.5 rounded-full transition-colors cursor-pointer ${
+                  repeatMode !== 'off'
+                    ? 'text-[#C2410C] dark:text-[#FB923C] bg-orange-50 dark:bg-[#F97316]/12'
+                    : 'text-slate-400 hover:text-slate-900 dark:text-[#6B7485] dark:hover:text-white'
+                }`}
+              >
+                {repeatMode === 'one' ? (
+                  <Repeat1 className="w-3.5 h-3.5" />
+                ) : (
+                  <Repeat className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5">

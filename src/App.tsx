@@ -8,6 +8,8 @@ import type {
   BatchSearchItem,
   BitrateOption,
   ConversionJob,
+  LibraryCollections,
+  LibraryPlaylist,
   LibraryResponse,
   LibrarySort,
   LibraryTrack,
@@ -15,6 +17,8 @@ import type {
   NozikaAlbumDetail,
   NozikaTrackItem,
   PlayerTrack,
+  PublicSiteConfig,
+  RepeatMode,
   SearchMode,
   SearchResult,
   SearchSourceFilter,
@@ -30,11 +34,16 @@ import { TagEditModal } from './components/TagEditModal';
 import { FetchOptionsModal, type FetchOptionsPayload } from './components/FetchOptionsModal';
 import { Footer } from './components/Footer';
 import { LegalPageView } from './components/LegalPageView';
+import { ArticlesView } from './components/ArticlesView';
+import { AdminView } from './components/AdminView';
+import { AdSlot } from './components/AdSlot';
 import { readJsonResponse } from './lib/http';
 
 export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('search');
   const [legalPage, setLegalPage] = useState<LegalPageId | null>(null);
+  const [siteConfig, setSiteConfig] = useState<PublicSiteConfig | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [defaultBitrate, setDefaultBitrate] = useState<BitrateOption>(192);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -90,16 +99,22 @@ export default function App() {
   const [libraryTracks, setLibraryTracks] = useState<LibraryTrack[]>([]);
   const [libraryTotalCount, setLibraryTotalCount] = useState(0);
   const [libraryTotalBytes, setLibraryTotalBytes] = useState(0);
+  const [libraryMaxBytes, setLibraryMaxBytes] = useState(2 * 1024 * 1024 * 1024);
   const [libraryLoading, setLibraryLoading] = useState(true);
   const [libraryQuery, setLibraryQuery] = useState('');
   const [librarySourceFilter, setLibrarySourceFilter] = useState<'all' | AudioSource>('all');
   const [librarySort, setLibrarySort] = useState<LibrarySort>('newest');
+  const [likedIds, setLikedIds] = useState<string[]>([]);
+  const [playlists, setPlaylists] = useState<LibraryPlaylist[]>([]);
 
   // Modals & player
   const [editingTrack, setEditingTrack] = useState<LibraryTrack | null>(null);
   const [optionsResult, setOptionsResult] = useState<SearchResult | null>(null);
   const [activePlayerTrack, setActivePlayerTrack] = useState<PlayerTrack | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [shuffleEnabled, setShuffleEnabled] = useState(false);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>('off');
+  const [playerQueueIds, setPlayerQueueIds] = useState<string[]>([]);
 
   // Toast notice (subtle, transient)
   const [toast, setToast] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
@@ -110,6 +125,39 @@ export default function App() {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3500);
   }, []);
+
+  const fetchSiteConfig = useCallback(async () => {
+    try {
+      const res = await fetch('/api/site');
+      if (!res.ok) return;
+      const data = await readJsonResponse<PublicSiteConfig>(res, 'Failed to load site settings.');
+      setSiteConfig(data);
+    } catch {
+      // Keep defaults on transient failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchSiteConfig();
+  }, [fetchSiteConfig]);
+
+  const cmsFeatures = siteConfig?.features;
+  const cmsSiteMeta = siteConfig?.siteMeta;
+  const cmsPages = siteConfig?.pages;
+  const cmsAds = siteConfig?.ads || [];
+  const cmsArticles = siteConfig?.articles || [];
+  const batchSearchEnabled = cmsFeatures?.batchSearch ?? true;
+  const localConverterEnabled = cmsFeatures?.localConverter ?? true;
+  const zipDownloadsEnabled = cmsFeatures?.zipDownloads ?? true;
+  const localPlayerEnabled = cmsFeatures?.localPlayer ?? true;
+  const articlesEnabled = cmsFeatures?.articlesSection ?? true;
+  const adsEnabled = cmsFeatures?.adsEnabled ?? true;
+
+  useEffect(() => {
+    if (!batchSearchEnabled && searchMode === 'batch') {
+      setSearchMode('single');
+    }
+  }, [batchSearchEnabled, searchMode]);
 
   const fetchLibrary = useCallback(async (q = libraryQuery, source = librarySourceFilter, sort = librarySort) => {
     try {
@@ -123,12 +171,27 @@ export default function App() {
       setLibraryTracks(data.tracks);
       setLibraryTotalCount(data.totalCount);
       setLibraryTotalBytes(data.totalBytes);
+      if (typeof data.maxBytes === 'number' && data.maxBytes > 0) {
+        setLibraryMaxBytes(data.maxBytes);
+      }
     } catch {
       // Keep previous list on transient failure
     } finally {
       setLibraryLoading(false);
     }
   }, [libraryQuery, librarySourceFilter, librarySort]);
+
+  const fetchCollections = useCallback(async () => {
+    try {
+      const res = await fetch('/api/library/collections');
+      if (!res.ok) return;
+      const data = await readJsonResponse<LibraryCollections>(res, 'Failed to load collections.');
+      setLikedIds(Array.isArray(data.likedIds) ? data.likedIds : []);
+      setPlaylists(Array.isArray(data.playlists) ? data.playlists : []);
+    } catch {
+      // Keep previous collections on transient error
+    }
+  }, []);
 
   const fetchJobs = useCallback(async () => {
     try {
@@ -337,8 +400,9 @@ export default function App() {
     if (initialLoadedRef.current) return;
     initialLoadedRef.current = true;
     void fetchLibrary('', 'all', 'newest');
+    void fetchCollections();
     void fetchJobs();
-  }, [fetchLibrary, fetchJobs]);
+  }, [fetchLibrary, fetchCollections, fetchJobs]);
 
   // Refetch library when filters change
   useEffect(() => {
@@ -790,7 +854,10 @@ export default function App() {
   );
 
   const handlePlayLibraryTrack = useCallback(
-    (track: LibraryTrack) => {
+    (track: LibraryTrack, queueIds?: string[]) => {
+      if (queueIds && queueIds.length > 0) {
+        setPlayerQueueIds(queueIds);
+      }
       if (activePlayerTrack?.id === track.id) {
         setIsPlaying((p) => !p);
         return;
@@ -811,6 +878,199 @@ export default function App() {
     },
     [activePlayerTrack?.id]
   );
+
+  const handleToggleLike = useCallback(
+    async (trackId: string) => {
+      try {
+        const res = await fetch(`/api/library/likes/${encodeURIComponent(trackId)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const data = await readJsonResponse<LibraryCollections & { error?: string }>(
+          res,
+          'Could not update Liked Songs.'
+        );
+        if (!res.ok) throw new Error(data.error || 'Could not update Liked Songs.');
+        const isNowLiked = data.likedIds.includes(trackId);
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        showToast(isNowLiked ? 'Added to Liked Songs.' : 'Removed from Liked Songs.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update Liked Songs.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleBatchLike = useCallback(
+    async (trackIds: string[], liked: boolean) => {
+      if (trackIds.length === 0) return;
+      try {
+        const res = await fetch('/api/library/likes/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trackIds, liked }),
+        });
+        const data = await readJsonResponse<LibraryCollections & { error?: string }>(
+          res,
+          'Could not update Liked Songs.'
+        );
+        if (!res.ok) throw new Error(data.error || 'Could not update Liked Songs.');
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        showToast(
+          liked
+            ? `Saved ${trackIds.length} ${trackIds.length === 1 ? 'song' : 'songs'} to Liked Songs.`
+            : `Removed ${trackIds.length} ${trackIds.length === 1 ? 'song' : 'songs'} from Liked Songs.`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update Liked Songs.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleCreatePlaylist = useCallback(
+    async (name: string, description = '', trackIds: string[] = []): Promise<LibraryPlaylist | null> => {
+      try {
+        const res = await fetch('/api/library/playlists', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, description, trackIds }),
+        });
+        const data = await readJsonResponse<
+          LibraryCollections & { createdPlaylistId?: string; error?: string }
+        >(res, 'Could not create playlist.');
+        if (!res.ok) throw new Error(data.error || 'Could not create playlist.');
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        const created =
+          data.playlists.find((p) => p.id === data.createdPlaylistId) || null;
+        showToast(`Created playlist "${created?.name || name}".`);
+        return created;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not create playlist.', 'error');
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleUpdatePlaylist = useCallback(
+    async (id: string, updates: { name?: string; description?: string }) => {
+      try {
+        const res = await fetch(`/api/library/playlists/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updates),
+        });
+        const data = await readJsonResponse<LibraryCollections & { error?: string }>(
+          res,
+          'Could not update playlist.'
+        );
+        if (!res.ok) throw new Error(data.error || 'Could not update playlist.');
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        showToast('Updated playlist details.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not update playlist.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    async (id: string) => {
+      try {
+        const res = await fetch(`/api/library/playlists/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        });
+        const data = await readJsonResponse<LibraryCollections & { error?: string }>(
+          res,
+          'Could not delete playlist.'
+        );
+        if (!res.ok) throw new Error(data.error || 'Could not delete playlist.');
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        showToast('Deleted playlist.');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Could not delete playlist.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleAddTracksToPlaylist = useCallback(
+    async (playlistId: string, trackIds: string[]) => {
+      if (trackIds.length === 0) return;
+      try {
+        const prevIds = new Set(
+          playlists.find((p) => p.id === playlistId)?.trackIds || []
+        );
+        const res = await fetch(`/api/library/playlists/${encodeURIComponent(playlistId)}/tracks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trackIds }),
+        });
+        const data = await readJsonResponse<LibraryCollections & { error?: string }>(
+          res,
+          'Could not add songs to playlist.'
+        );
+        if (!res.ok) throw new Error(data.error || 'Could not add songs to playlist.');
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        const target = data.playlists.find((p) => p.id === playlistId);
+        const addedCount = target
+          ? target.trackIds.filter((id) => !prevIds.has(id)).length
+          : 0;
+        showToast(
+          addedCount > 0
+            ? `Added ${addedCount} ${addedCount === 1 ? 'song' : 'songs'} to "${target?.name || 'playlist'}".`
+            : `Already in "${target?.name || 'playlist'}".`
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Could not add songs to playlist.',
+          'error'
+        );
+      }
+    },
+    [playlists, showToast]
+  );
+
+  const handleRemoveTrackFromPlaylist = useCallback(
+    async (playlistId: string, trackId: string) => {
+      try {
+        const res = await fetch(
+          `/api/library/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`,
+          { method: 'DELETE' }
+        );
+        const data = await readJsonResponse<LibraryCollections & { error?: string }>(
+          res,
+          'Could not remove song from playlist.'
+        );
+        if (!res.ok) throw new Error(data.error || 'Could not remove song from playlist.');
+        setLikedIds(data.likedIds);
+        setPlaylists(data.playlists);
+        showToast('Removed song from playlist.');
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Could not remove song from playlist.',
+          'error'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  const handleToggleShuffle = useCallback(() => {
+    setShuffleEnabled((prev) => !prev);
+  }, []);
+
+  const handleCycleRepeat = useCallback(() => {
+    setRepeatMode((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'));
+  }, []);
 
   const handleSaveTags = useCallback(
     async (id: string, updates: { title: string; artist: string; album: string; genre: string; year: string }) => {
@@ -842,9 +1102,49 @@ export default function App() {
         setIsPlaying(false);
       }
       await fetchLibrary();
+      await fetchCollections();
       showToast('Removed MP3 from library.');
     },
-    [activePlayerTrack?.id, fetchLibrary, showToast]
+    [activePlayerTrack?.id, fetchLibrary, fetchCollections, showToast]
+  );
+
+  const handleBatchDeleteTracks = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      try {
+        const res = await fetch('/api/library/delete/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids }),
+        });
+        const data = await readJsonResponse<{
+          ok?: boolean;
+          deletedIds?: string[];
+          deletedCount?: number;
+          error?: string;
+        }>(res, 'Could not delete selected tracks.');
+        if (!res.ok) throw new Error(data.error || 'Could not delete selected tracks.');
+        const deletedSet = new Set(data.deletedIds || []);
+        if (activePlayerTrack && deletedSet.has(activePlayerTrack.id)) {
+          setActivePlayerTrack(null);
+          setIsPlaying(false);
+        }
+        await fetchLibrary();
+        await fetchCollections();
+        const count = typeof data.deletedCount === 'number' ? data.deletedCount : deletedSet.size;
+        showToast(
+          count > 0
+            ? `Deleted ${count} ${count === 1 ? 'MP3' : 'MP3s'} from library.`
+            : 'No matching tracks found to delete.'
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Could not delete selected tracks.',
+          'error'
+        );
+      }
+    },
+    [activePlayerTrack, fetchLibrary, fetchCollections, showToast]
   );
 
   const handleDeleteJob = useCallback(async (id: string) => {
@@ -854,11 +1154,16 @@ export default function App() {
     }
   }, []);
 
-  // Prev/Next navigation across library or preview results
+  // Prev/Next navigation across active collection queue, full library, or preview results
   const currentPlaylistContext = useMemo(() => {
     if (!activePlayerTrack) return { index: -1, items: [] as PlayerTrack[] };
     if (activePlayerTrack.isLibraryTrack) {
-      const items: PlayerTrack[] = libraryTracks.map((t) => ({
+      const byId = new Map(libraryTracks.map((t) => [t.id, t]));
+      const queuedTracks =
+        playerQueueIds.length > 0 && playerQueueIds.includes(activePlayerTrack.id)
+          ? playerQueueIds.map((id) => byId.get(id)).filter((t): t is LibraryTrack => Boolean(t))
+          : libraryTracks;
+      const items: PlayerTrack[] = queuedTracks.map((t) => ({
         id: t.id,
         title: t.title,
         artist: t.artist,
@@ -885,21 +1190,53 @@ export default function App() {
       sourceResult: r,
     }));
     return { index: items.findIndex((i) => i.id === activePlayerTrack.id), items };
-  }, [activePlayerTrack, libraryTracks, results]);
+  }, [activePlayerTrack, libraryTracks, playerQueueIds, results]);
+
+  const canPrev =
+    currentPlaylistContext.items.length > 0 &&
+    (currentPlaylistContext.index > 0 ||
+      repeatMode === 'all' ||
+      (shuffleEnabled && currentPlaylistContext.items.length > 1));
+
+  const canNext =
+    currentPlaylistContext.items.length > 0 &&
+    ((currentPlaylistContext.index >= 0 &&
+      currentPlaylistContext.index < currentPlaylistContext.items.length - 1) ||
+      repeatMode === 'all' ||
+      (shuffleEnabled && currentPlaylistContext.items.length > 1));
 
   const handlePrev = () => {
-    if (currentPlaylistContext.index > 0) {
-      setActivePlayerTrack(currentPlaylistContext.items[currentPlaylistContext.index - 1]);
+    const { items, index } = currentPlaylistContext;
+    if (items.length === 0) return;
+    if (shuffleEnabled && items.length > 1) {
+      const candidates = items.filter((_, i) => i !== index);
+      setActivePlayerTrack(candidates[Math.floor(Math.random() * candidates.length)]);
+      setIsPlaying(true);
+      return;
+    }
+    if (index > 0) {
+      setActivePlayerTrack(items[index - 1]);
+      setIsPlaying(true);
+    } else if (repeatMode === 'all') {
+      setActivePlayerTrack(items[items.length - 1]);
       setIsPlaying(true);
     }
   };
 
   const handleNext = () => {
-    if (
-      currentPlaylistContext.index >= 0 &&
-      currentPlaylistContext.index < currentPlaylistContext.items.length - 1
-    ) {
-      setActivePlayerTrack(currentPlaylistContext.items[currentPlaylistContext.index + 1]);
+    const { items, index } = currentPlaylistContext;
+    if (items.length === 0) return;
+    if (shuffleEnabled && items.length > 1) {
+      const candidates = items.filter((_, i) => i !== index);
+      setActivePlayerTrack(candidates[Math.floor(Math.random() * candidates.length)]);
+      setIsPlaying(true);
+      return;
+    }
+    if (index >= 0 && index < items.length - 1) {
+      setActivePlayerTrack(items[index + 1]);
+      setIsPlaying(true);
+    } else if (repeatMode === 'all') {
+      setActivePlayerTrack(items[0]);
       setIsPlaying(true);
     }
   };
@@ -921,7 +1258,16 @@ export default function App() {
         onCloseMobileMenu={() => setMobileMenuOpen(false)}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
+        siteName={cmsSiteMeta?.siteName || 'SoundFetch'}
+        showConverter={localConverterEnabled}
+        showArticles={articlesEnabled}
       />
+
+      {cmsFeatures?.showAnnouncement && cmsSiteMeta?.announcementText && (
+        <div className="px-4 sm:px-6 lg:px-8 py-2 bg-[#C2410C] text-white dark:bg-[#F97316] dark:text-[#0C0F14] text-xs font-medium text-center shrink-0">
+          {cmsSiteMeta.announcementText}
+        </div>
+      )}
 
       <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
 
@@ -949,6 +1295,8 @@ export default function App() {
           {legalPage ? (
             <LegalPageView
               page={legalPage}
+              pages={cmsPages}
+              contactEmail={cmsSiteMeta?.contactEmail}
               onSelectPage={(next) => {
                 setLegalPage(next);
                 mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1003,6 +1351,12 @@ export default function App() {
               onPreviewResult={handlePreviewResult}
               jobs={jobs}
               librarySourceIds={librarySourceIds}
+              heroTitle={cmsSiteMeta?.heroTitle}
+              heroSubtitle={cmsSiteMeta?.heroSubtitle}
+              batchSearchEnabled={batchSearchEnabled}
+              localPlayerEnabled={localPlayerEnabled}
+              ads={cmsAds}
+              adsEnabled={adsEnabled}
             />
           )}
 
@@ -1019,6 +1373,7 @@ export default function App() {
               }}
               onOpenSearch={() => setActiveView('search')}
               onOpenConvert={() => setActiveView('convert')}
+              zipDownloadsEnabled={zipDownloadsEnabled}
             />
           )}
 
@@ -1027,6 +1382,7 @@ export default function App() {
               tracks={libraryTracks}
               totalCount={libraryTotalCount}
               totalBytes={libraryTotalBytes}
+              maxBytes={libraryMaxBytes}
               loading={libraryLoading}
               searchQuery={libraryQuery}
               onSearchQueryChange={setLibraryQuery}
@@ -1039,9 +1395,25 @@ export default function App() {
               onPlayTrack={handlePlayLibraryTrack}
               onEditTags={setEditingTrack}
               onDeleteTrack={handleDeleteTrack}
+              onBatchDeleteTracks={handleBatchDeleteTracks}
               onOpenSearch={() => setActiveView('search')}
               onOpenConvert={() => setActiveView('convert')}
               onOpenLocalPlay={openLocalFilePicker}
+              zipDownloadsEnabled={zipDownloadsEnabled}
+              likedIds={likedIds}
+              playlists={playlists}
+              shuffleEnabled={shuffleEnabled}
+              onToggleShuffle={handleToggleShuffle}
+              repeatMode={repeatMode}
+              onCycleRepeat={handleCycleRepeat}
+              onToggleLike={handleToggleLike}
+              onBatchLike={handleBatchLike}
+              onCreatePlaylist={handleCreatePlaylist}
+              onUpdatePlaylist={handleUpdatePlaylist}
+              onDeletePlaylist={handleDeletePlaylist}
+              onAddTracksToPlaylist={handleAddTracksToPlaylist}
+              onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+              onToast={showToast}
             />
           )}
 
@@ -1058,13 +1430,60 @@ export default function App() {
               }}
             />
           )}
+
+          {activeView === 'articles' && (
+            <ArticlesView
+              articles={cmsArticles}
+              ads={cmsAds}
+              adsEnabled={adsEnabled}
+              onBackToApp={() => {
+                setActiveView('search');
+                mainRef.current?.scrollTo({ top: 0 });
+              }}
+            />
+          )}
+
+          {activeView === 'admin' && (
+            <AdminView
+              token={adminToken}
+              onTokenChange={setAdminToken}
+              onCmsUpdated={fetchSiteConfig}
+              onBackToApp={() => {
+                setActiveView('search');
+                mainRef.current?.scrollTo({ top: 0 });
+              }}
+              onToast={showToast}
+            />
+          )}
             </>
           )}
           </div>
+
+          {activeView !== 'admin' && !legalPage && (
+            <div className="max-w-[1380px] w-full mx-auto px-4 sm:px-6 lg:px-8 pb-6">
+              <AdSlot ads={cmsAds} placement="footer_banner" enabled={adsEnabled} />
+            </div>
+          )}
+
           <Footer
             activeLegalPage={legalPage}
+            activeIsAdmin={!legalPage && activeView === 'admin'}
+            activeIsArticles={!legalPage && activeView === 'articles'}
+            siteName={cmsSiteMeta?.siteName || 'SoundFetch'}
+            pages={cmsPages}
+            showArticlesLink={articlesEnabled}
             onOpenLegal={(page) => {
               setLegalPage(page);
+              mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenArticles={() => {
+              setLegalPage(null);
+              setActiveView('articles');
+              mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenAdmin={() => {
+              setLegalPage(null);
+              setActiveView('admin');
               mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           />
@@ -1076,11 +1495,16 @@ export default function App() {
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onPrev={handlePrev}
           onNext={handleNext}
-          canPrev={currentPlaylistContext.index > 0}
-          canNext={
-            currentPlaylistContext.index >= 0 &&
-            currentPlaylistContext.index < currentPlaylistContext.items.length - 1
-          }
+          canPrev={canPrev}
+          canNext={canNext}
+          shuffleEnabled={shuffleEnabled}
+          onToggleShuffle={handleToggleShuffle}
+          repeatMode={repeatMode}
+          onCycleRepeat={handleCycleRepeat}
+          isLiked={Boolean(activePlayerTrack?.isLibraryTrack && likedIds.includes(activePlayerTrack.id))}
+          onToggleLike={(track) => {
+            if (track.isLibraryTrack) void handleToggleLike(track.id);
+          }}
           onClose={() => {
             setActivePlayerTrack(null);
             setIsPlaying(false);

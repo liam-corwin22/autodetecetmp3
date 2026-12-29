@@ -4,8 +4,9 @@ export type SearchMode = 'single' | 'batch';
 export type NumericBitrate = 128 | 192 | 256 | 320;
 export type BitrateOption = 'auto' | NumericBitrate;
 export type SampleRateOption = 44100 | 48000;
-export type ActiveView = 'search' | 'queue' | 'library' | 'convert';
-export type LegalPageId = 'about' | 'terms' | 'privacy' | 'dmca' | 'cookies' | 'disclaimer';
+export type ActiveView = 'search' | 'queue' | 'library' | 'convert' | 'articles' | 'admin';
+export type BuiltInLegalPageId = 'about' | 'terms' | 'privacy' | 'dmca' | 'cookies' | 'disclaimer';
+export type LegalPageId = BuiltInLegalPageId | (string & {});
 export type LibrarySort = 'newest' | 'title' | 'duration' | 'size';
 
 export interface SearchResult {
@@ -181,4 +182,121 @@ export interface LibraryResponse {
   tracks: LibraryTrack[];
   totalCount: number;
   totalBytes: number;
+  maxBytes?: number;
 }
+
+export type RepeatMode = 'off' | 'all' | 'one';
+
+export interface LibraryPlaylist {
+  id: string;
+  name: string;
+  description: string;
+  trackIds: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibraryCollections {
+  likedIds: string[];
+  playlists: LibraryPlaylist[];
+}
+
+/* ==================== CMS & Admin Types ==================== */
+
+export interface CmsPage {
+  id: string;
+  label: string;
+  title: string;
+  summary: string;
+  updated: string;
+  body: string;
+  showInFooter: boolean;
+  isBuiltIn?: boolean;
+}
+
+export interface CmsFeatureFlags {
+  batchSearch: boolean;
+  localConverter: boolean;
+  zipDownloads: boolean;
+  localPlayer: boolean;
+  articlesSection: boolean;
+  adsEnabled: boolean;
+  showAnnouncement: boolean;
+}
+
+export interface CmsSiteMeta {
+  siteName: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  contactEmail: string;
+  announcementText: string;
+}
+
+export type CmsAdPlacement = 'home_top' | 'home_mid' | 'articles_top' | 'footer_banner';
+export type CmsAdStyle = 'subtle' | 'card' | 'accent';
+
+export interface CmsAd {
+  id: string;
+  title: string;
+  description: string;
+  ctaText: string;
+  targetUrl: string;
+  imageUrl: string;
+  label: string;
+  placement: CmsAdPlacement;
+  style: CmsAdStyle;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CmsArticle {
+  id: string;
+  slug: string;
+  title: string;
+  category: string;
+  excerpt: string;
+  body: string;
+  coverImageUrl: string;
+  author: string;
+  readTime: string;
+  published: boolean;
+  featured: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicSiteConfig {
+  siteMeta: CmsSiteMeta;
+  features: CmsFeatureFlags;
+  pages: CmsPage[];
+  ads: CmsAd[];
+  articles: CmsArticle[];
+}
+
+export interface AdminCmsData {
+  siteMeta: CmsSiteMeta;
+  features: CmsFeatureFlags;
+  pages: CmsPage[];
+  ads: CmsAd[];
+  articles: CmsArticle[];
+  stats: {
+    pagesCount: number;
+    publishedArticlesCount: number;
+    draftArticlesCount: number;
+    activeAdsCount: number;
+    totalAdsCount: number;
+    enabledFeaturesCount: number;
+    totalFeaturesCount: number;
+    libraryTracksCount: number;
+    libraryBytes: number;
+  };
+  authMode: 'env' | 'local';
+}
+
+export interface AdminAuthStatus {
+  configured: boolean;
+  mode: 'env' | 'local' | 'setup';
+  authenticated: boolean;
+}
+

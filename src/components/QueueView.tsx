@@ -25,6 +25,7 @@ interface QueueViewProps {
   onSearchSimilar: (query: string) => void;
   onOpenSearch: () => void;
   onOpenConvert: () => void;
+  zipDownloadsEnabled?: boolean;
 }
 
 export function QueueView({
@@ -34,6 +35,7 @@ export function QueueView({
   onSearchSimilar,
   onOpenSearch,
   onOpenConvert,
+  zipDownloadsEnabled = true,
 }: QueueViewProps) {
   const [selectedTrackIds, setSelectedTrackIds] = useState<Set<string>>(new Set());
   const [zipBusy, setZipBusy] = useState(false);
@@ -131,7 +133,7 @@ export function QueueView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {downloadableIds.length > 0 && (
+          {zipDownloadsEnabled && downloadableIds.length > 0 && (
             <button
               type="button"
               disabled={zipBusy}
@@ -179,7 +181,7 @@ export function QueueView({
         </div>
       )}
 
-      {downloadableIds.length > 0 && (
+      {zipDownloadsEnabled && downloadableIds.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-white dark:bg-[#13171F] border border-slate-200 dark:border-white/[0.07]">
           <div className="flex flex-wrap items-center gap-3">
             <button

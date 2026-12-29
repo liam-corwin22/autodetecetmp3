@@ -13,6 +13,8 @@ import yts from 'yt-search';
 import { Ytdl } from '@distube/ytdl-core';
 import { Innertube } from 'youtubei.js';
 import { ZipArchive, type ArchiverError } from 'archiver';
+import { registerCmsRoutes } from './server-cms.ts';
+import { registerCollectionRoutes } from './server-collections.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_ROOT = process.cwd();
@@ -20,6 +22,7 @@ const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : pat
 const LIBRARY_DIR = path.resolve(DATA_DIR, 'library');
 const TMP_DIR = path.resolve(DATA_DIR, 'tmp');
 const LIBRARY_DB_PATH = path.resolve(DATA_DIR, 'library.json');
+const MAX_LIBRARY_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max MP3 Library storage
 const DIST_DIR = path.resolve(APP_ROOT, 'dist');
 const AUDIUS_APP_NAME = 'soundfetch';
 const AUDIUS_API_BASE = 'https://discoveryprovider.audius.co/v1';
@@ -563,6 +566,11 @@ async function writeLibraryDb(entries: RawLibraryEntry[]): Promise<void> {
   const tmpPath = `${LIBRARY_DB_PATH}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   await fsp.writeFile(tmpPath, JSON.stringify(entries, null, 2), 'utf8');
   await fsp.rename(tmpPath, LIBRARY_DB_PATH);
+}
+
+async function getLibraryUsedBytes(): Promise<number> {
+  const entries = await readLibraryDb();
+  return entries.reduce((sum, e) => sum + (Number(e.sizeBytes) || 0), 0);
 }
 
 function updateJob(id: string, patch: Partial<ConversionJob>): void {
@@ -2860,11 +2868,22 @@ async function finalizeJobToLibrary(params: {
     createdAt: new Date().toISOString(),
   };
 
+  let quotaExceeded = false;
   await withLibraryLock(async () => {
     const current = await readLibraryDb();
+    const usedBytes = current.reduce((sum, item) => sum + (Number(item.sizeBytes) || 0), 0);
+    if (usedBytes + stat.size > MAX_LIBRARY_BYTES) {
+      quotaExceeded = true;
+      return;
+    }
     current.unshift(entry);
     await writeLibraryDb(current);
   });
+
+  if (quotaExceeded) {
+    await safeUnlink(outputPath);
+    throw new Error('MP3 Library storage limit reached (2.00 GB max). Delete tracks in the MP3 Library to free up space.');
+  }
 
   const pub = toPublicTrack(entry);
   updateJob(params.jobId, {
@@ -3748,6 +3767,12 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/jobs/fetch', async (req, res) => {
+    if ((await getLibraryUsedBytes()) >= MAX_LIBRARY_BYTES) {
+      res.status(507).json({
+        error: 'MP3 Library storage limit reached (2.00 GB max). Delete some tracks to free up space.',
+      });
+      return;
+    }
     const body = (req.body || {}) as Record<string, unknown>;
     const source = body.source;
     const sourceId = typeof body.sourceId === 'string' ? body.sourceId.trim() : '';
@@ -3850,7 +3875,13 @@ async function startServer(): Promise<void> {
     res.status(202).json(jobs.get(job.id) || job);
   });
 
-  app.post('/api/jobs/fetch/batch', (req, res) => {
+  app.post('/api/jobs/fetch/batch', async (req, res) => {
+    if ((await getLibraryUsedBytes()) >= MAX_LIBRARY_BYTES) {
+      res.status(507).json({
+        error: 'MP3 Library storage limit reached (2.00 GB max). Delete some tracks to free up space.',
+      });
+      return;
+    }
     const body = (req.body || {}) as { items?: unknown };
     const rawItems = Array.isArray(body.items) ? body.items : [];
     if (rawItems.length === 0) {
@@ -3960,6 +3991,14 @@ async function startServer(): Promise<void> {
     if (file.size === 0) {
       await safeUnlink(safeInputPath);
       res.status(400).json({ error: 'Uploaded file is empty.' });
+      return;
+    }
+
+    if ((await getLibraryUsedBytes()) >= MAX_LIBRARY_BYTES) {
+      await safeUnlink(safeInputPath);
+      res.status(507).json({
+        error: 'MP3 Library storage limit reached (2.00 GB max). Delete some tracks to free up space.',
+      });
       return;
     }
 
@@ -4140,6 +4179,7 @@ async function startServer(): Promise<void> {
       tracks: filtered.map(toPublicTrack),
       totalCount: existing.length,
       totalBytes,
+      maxBytes: MAX_LIBRARY_BYTES,
     });
   });
 
@@ -4357,6 +4397,37 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
+  app.post('/api/library/delete/batch', async (req, res) => {
+    const body = (req.body || {}) as { ids?: unknown };
+    const rawIds = Array.isArray(body.ids)
+      ? Array.from(
+          new Set(body.ids.filter((id): id is string => typeof id === 'string' && UUID_RE.test(id)))
+        ).slice(0, 500)
+      : [];
+    if (rawIds.length === 0) {
+      res.status(400).json({ error: 'Select at least one valid track to delete.' });
+      return;
+    }
+    const targetSet = new Set(rawIds);
+    const deletedIds = await withLibraryLock(async () => {
+      const entries = await readLibraryDb();
+      const kept: typeof entries = [];
+      const removed: typeof entries = [];
+      for (const entry of entries) {
+        if (targetSet.has(entry.id)) removed.push(entry);
+        else kept.push(entry);
+      }
+      if (removed.length === 0) return [] as string[];
+      for (const entry of removed) {
+        const mp3Path = safeResolveIn(LIBRARY_DIR, entry.filename);
+        if (mp3Path) await safeUnlink(mp3Path);
+      }
+      await writeLibraryDb(kept);
+      return removed.map((r) => r.id);
+    });
+    res.json({ ok: true, deletedIds, deletedCount: deletedIds.length });
+  });
+
   app.get('/api/library/:id/stream', async (req, res) => {
     const id = req.params.id;
     if (!UUID_RE.test(id)) {
@@ -4475,6 +4546,23 @@ async function startServer(): Promise<void> {
         }
       }
     );
+  });
+
+  registerCollectionRoutes(app, {
+    dataDir: DATA_DIR,
+    getValidTrackIds: async () => {
+      const entries = await readLibraryDb();
+      return new Set(entries.map((e) => e.id));
+    },
+  });
+
+  registerCmsRoutes(app, {
+    dataDir: DATA_DIR,
+    getLibraryStats: async () => {
+      const entries = await readLibraryDb();
+      const totalBytes = entries.reduce((sum, e) => sum + (Number(e.sizeBytes) || 0), 0);
+      return { count: entries.length, totalBytes };
+    },
   });
 
   // Catch unmatched /api routes in both dev and production so they never return HTML

@@ -1,4 +1,4 @@
-import { Menu, Search, Download, Disc3, Upload, Sun, Moon, X } from 'lucide-react';
+import { Menu, Search, Download, Disc3, Upload, BookOpen, Sun, Moon, X } from 'lucide-react';
 import type { ActiveView } from '../types';
 import { formatBytes } from '../lib/format';
 
@@ -13,13 +13,17 @@ interface TopBarProps {
   onCloseMobileMenu: () => void;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
+  siteName?: string;
+  showConverter?: boolean;
+  showArticles?: boolean;
 }
 
-const NAV_ITEMS: Array<{ id: ActiveView; label: string; icon: typeof Search }> = [
+const ALL_NAV_ITEMS: Array<{ id: ActiveView; label: string; icon: typeof Search }> = [
   { id: 'search', label: 'Fetch & Search', icon: Search },
   { id: 'queue', label: 'Queue', icon: Download },
   { id: 'library', label: 'MP3 Library', icon: Disc3 },
   { id: 'convert', label: 'Convert File', icon: Upload },
+  { id: 'articles', label: 'Articles', icon: BookOpen },
 ];
 
 export function TopBar({
@@ -33,7 +37,16 @@ export function TopBar({
   onCloseMobileMenu,
   theme,
   onToggleTheme,
+  siteName = 'SoundFetch',
+  showConverter = true,
+  showArticles = true,
 }: TopBarProps) {
+  const navItems = ALL_NAV_ITEMS.filter((item) => {
+    if (item.id === 'convert' && !showConverter) return false;
+    if (item.id === 'articles' && !showArticles) return false;
+    return true;
+  });
+
   return (
     <>
       <header className="h-16 px-4 sm:px-6 lg:px-8 border-b border-slate-200 dark:border-white/[0.07] bg-white/95 dark:bg-[#0C0F14]/95 backdrop-blur-sm flex items-center justify-between gap-4 shrink-0 transition-colors">
@@ -60,13 +73,13 @@ export function TopBar({
               height={26}
               className="w-[26px] h-[26px] rounded-[7px] shrink-0"
             />
-            <span>SoundFetch</span>
+            <span>{siteName}</span>
           </button>
         </div>
 
         {/* Center: Primary top navigation menu */}
         <nav className="hidden md:flex items-center gap-1" aria-label="Primary navigation">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeView === item.id;
             return (
@@ -147,7 +160,7 @@ export function TopBar({
                   height={26}
                   className="w-[26px] h-[26px] rounded-[7px] shrink-0"
                 />
-                <span>SoundFetch</span>
+                <span>{siteName}</span>
               </button>
               <button
                 type="button"
@@ -160,7 +173,7 @@ export function TopBar({
             </div>
 
             <nav className="flex-1 px-3 py-5 space-y-1 overflow-y-auto" aria-label="Mobile navigation">
-              {NAV_ITEMS.map((item) => {
+              {navItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeView === item.id;
                 return (

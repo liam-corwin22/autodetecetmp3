@@ -25,6 +25,7 @@ import type {
   ArchiveTrackItem,
   BatchSearchItem,
   BitrateOption,
+  CmsAd,
   ConversionJob,
   NozikaAlbumDetail,
   NozikaTrackItem,
@@ -39,6 +40,7 @@ import { readJsonResponse } from '../lib/http';
 import { Artwork } from './Artwork';
 import { ArchiveTracklistPanel } from './ArchiveTracklistPanel';
 import { NozikaTracklistPanel } from './NozikaTracklistPanel';
+import { AdSlot } from './AdSlot';
 
 interface FetchSearchViewProps {
   searchMode: SearchMode;
@@ -82,6 +84,12 @@ interface FetchSearchViewProps {
   onPreviewNozikaTrack: (detail: NozikaAlbumDetail, track: NozikaTrackItem) => void;
   onFetchNozikaTrack: (detail: NozikaAlbumDetail, track: NozikaTrackItem) => void;
   onFetchAllNozikaTracks: (detail: NozikaAlbumDetail) => void;
+  heroTitle?: string;
+  heroSubtitle?: string;
+  batchSearchEnabled?: boolean;
+  localPlayerEnabled?: boolean;
+  ads?: CmsAd[];
+  adsEnabled?: boolean;
 }
 
 const BITRATES: BitrateOption[] = ['auto', 128, 192, 256, 320];
@@ -168,6 +176,12 @@ export function FetchSearchView({
   onPreviewNozikaTrack,
   onFetchNozikaTrack,
   onFetchAllNozikaTracks,
+  heroTitle = 'Fetch, search, and play MP3 audio.',
+  heroSubtitle = 'Search songs, artists, or albums, paste audio links or multiple titles line-by-line, or play local audio files.',
+  batchSearchEnabled = true,
+  localPlayerEnabled = true,
+  ads = [],
+  adsEnabled = true,
 }: FetchSearchViewProps) {
   const [showEmbed, setShowEmbed] = useState(false);
   const [watchVideo, setWatchVideo] = useState<SearchResult | null>(null);
@@ -933,13 +947,14 @@ export function FetchSearchView({
                 className="font-display text-3xl sm:text-4xl font-semibold tracking-tight text-[#F1F3F6]"
                 style={{ textWrap: 'balance' }}
               >
-                Fetch, search, and play MP3 audio.
+                {heroTitle}
               </h1>
               <p className="text-sm sm:text-base text-[#D0D5DD] leading-relaxed">
-                Search songs, artists, or albums, paste audio links or multiple titles line-by-line, or play local audio files.
+                {heroSubtitle}
               </p>
             </div>
 
+            {batchSearchEnabled && (
             <div className="flex items-center gap-2 shrink-0">
               <div className="flex items-center gap-0.5 p-1 rounded-lg bg-black/50 border border-white/[0.18]">
                 <button
@@ -968,6 +983,7 @@ export function FetchSearchView({
                 </button>
               </div>
             </div>
+            )}
           </div>
 
           {searchMode === 'single' ? (
@@ -1007,6 +1023,7 @@ export function FetchSearchView({
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {localPlayerEnabled && (
                   <button
                     type="button"
                     onClick={onOpenLocalPlay}
@@ -1015,6 +1032,7 @@ export function FetchSearchView({
                     <Headphones className="w-3.5 h-3.5 text-[#C2410C]" />
                     <span>Play Local File</span>
                   </button>
+                  )}
                   <span className="text-xs text-[#CBD5E1] mr-0.5 hidden sm:inline">Try:</span>
                   {QUICK_QUERIES.map((term) => (
                     <button
@@ -1138,6 +1156,8 @@ export function FetchSearchView({
           )}
         </div>
       </section>
+
+      <AdSlot ads={ads} placement="home_top" enabled={adsEnabled} />
 
       {error && (
         <div className="flex items-start gap-3 px-4 py-3.5 rounded-xl bg-red-50 border border-red-200 text-sm text-red-800 dark:bg-red-500/10 dark:border-red-500/25 dark:text-red-200">
@@ -1686,6 +1706,8 @@ export function FetchSearchView({
           </section>
         </>
       )}
+
+      <AdSlot ads={ads} placement="home_mid" enabled={adsEnabled} />
 
       {/* Clean in-app YouTube video preview modal */}
       {watchVideo && (
